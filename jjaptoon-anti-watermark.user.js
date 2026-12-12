@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JJaptoon Anti-Watermark
 // @namespace    agora.local
-// @version      3.6.0
-// @description  Remove the Jjaptoon reader watermark. v3.6: the clean-image CDN host now blocks cross-origin fetch from newer site origins (CORS), so the main path is a direct <img> re-host to the clean host (image tags are CORS-exempt), with element tracking so reader swaps back to watermarked sources are undone; the fetch-rebuild path remains for origins where CORS is allowed.
+// @version      3.7.0
+// @description  Remove the Jjaptoon reader watermark. v3.7: reader now renders images through a same-origin watermarked fetch (blob pipeline) while the clean CDN host only allows CORS from older site origins. This shim (page context) swaps watermarked /_reader fetch responses for clean bytes delivered by the companion core script (extension XHR, no CORS limit). Install BOTH this script and jjaptoon-anti-watermark-core.user.js
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark.user.js
@@ -18,297 +18,303 @@
 // @grant        none
 // @license      MIT
 // ==/UserScript==
-
 (function () {
   'use strict';
 
-  if (window.__jjNoWm) return; // cegah dobel inject
-  window.__jjNoWm = true;
+  if (window.__jjNowmShim) return; // cegah dobel inject skrip yang sama
+  window.__jjNowmShim = true;
 
-  const DEBUG = false;
-  const MAX_FAIL = 6;
-  const TILE_TIMEOUT = 30000;
-  const MAX_RESWAP = 3; // berapa kali reader boleh "menang" sebelum kita menyerah per-img
-  // Host gambar bersih (CDN). img tag boleh cross-origin tanpa CORS; fetch tidak
-  // (worker-nya membatasi origin yang diizinkan).
-  const RAW_HOSTS = ['image-e9a3dae.jjaptoon.net'];
+  const VERSION = '3.7.0';
+  const TAG = '[jjaptoon-nowm]';
+  const CORE_TIMEOUT = 25000;   // dtk, tunggu balasan core
+  const MAX_FAIL = 6;           // core gagal beruntun -> jeda sementara
+  const PAUSE_MS = 60000;
+  const PER_PATH_MAX = 3;       // path raw gagal 3x -> blacklist sesi ini
+  const IMG_MAX_SWAP = 3;
 
-  const log = (...a) => { if (DEBUG) console.log('[jjaptoon-nowm]', ...a); };
-  const warned = new Set();
-  const warnOnce = (k, ...a) => { if (!warned.has(k)) { warned.add(k); console.warn('[jjaptoon-nowm]', ...a); } };
+  const RAW_CANDIDATES = ['https://image-e9a3dae.jjaptoon.net'];
+  const RAW_HOST_RE = /image-[a-z0-9-]+\.jjaptoon\.net/i;
+  const PROD_OBJ_RE = /^\/prod-obj\/cartoon\/upload\/.+?\.(?:jpg|jpeg|png|webp|bmp|gif|avif)$/i;
+  const AMZ_RE = /[?&]X-Amz-Signature=/;
+  // /_reader/{w}[/r2][/info|tile/{n}][r2?]/prod-obj/...
+  const READER_RE = /^\/_reader\/\d+(?:\/r2)?(?:\/(info|tile\/\d+))?(?:\/r2)?(\/prod-obj\/.*)$/;
 
-  const state = { ok: 0, fail: 0, disabled: false };
-  const failed = new Set();       // URL _reader yang raw-nya terbukti gagal
-  const imgTrack = new WeakMap(); // img -> { raw, orig, reswaps, done }
-  const blobs = new WeakMap();
-  let realFetch = null;
+  let rawHostCandidates = RAW_CANDIDATES.slice();
+  let rawHostScanned = false;
+  let coreAlive = false;
+  let coreVersion = '';
+  let failStreak = 0;
+  let failPausedUntil = 0;
+  const perPathFail = new Map(); // rawPath -> jumlah gagal
+  const counts = new Map();      // rawPath -> jumlah tile (dari /info)
+  const pending = new Map();     // id -> {resolve, reject, t}
+  let seq = 0;
 
-  let RAW_HOST = null;            // untuk img (tanpa verifikasi — img bebas CORS)
-  let FETCH_OK = null;            // true/false: apakah fetch cross-origin ke host raw boleh (CORS)
+  const log = (...a) => { try { console.log(TAG, ...a); } catch (e) {} };
 
-  const PREFIX = /\/_reader\/\d+(?:\/r2)?(?:\/tile\/\d+)?(?:\/info)?(?=\/prod-obj\/)/;
-  const TILE_RE = /\/_reader\/\d+(?:\/r2)?\/tile\/\d+(?=\/prod-obj\/)/;
-  const INFO_RE = /\/_reader\/\d+(?:\/r2)?\/info(?=\/prod-obj\/)/;
-  const infoFromTile = (u) => u.replace(/\/tile\/\d+(?=\/prod-obj\/)/, '/info');
-
-  function rawPath(u) { // buang prefix /_reader/... -> path /prod-obj/...
-    const m = PREFIX.exec(u);
-    if (!m) return null;
-    return u.slice(0, m.index) + u.slice(m.index + m[0].length);
+  // ---------- deteksi host raw (byte bersih) ----------
+  function addHost(h, front) {
+    if (!h || rawHostCandidates.includes(h)) return;
+    if (front) { rawHostCandidates = [h].concat(rawHostCandidates.filter((x) => x !== h)); }
+    else rawHostCandidates.push(h);
   }
 
-  function resolveHost() {
-    if (RAW_HOST) return;
+  function scanHostsFromPage(force) {
+    if (rawHostScanned && !force) return;
+    rawHostScanned = true;
     try {
-      const sc = document.getElementById('__NUXT_DATA__') || document.querySelector('script[type="application/json"]');
-      const m = sc && sc.textContent.match(/https:\/\/(image-[a-z0-9-]+\.jjaptoon\.net)/i);
-      if (m) { RAW_HOST = m[1]; return; }
-    } catch (e) { /* pakai kandidat */ }
-    RAW_HOST = RAW_HOSTS[0];
+      const html = document.documentElement ? document.documentElement.outerHTML : '';
+      if (!html) { rawHostScanned = false; return; }
+      const grab = (re) => { const m = html.match(re); if (m) addHost(m[1], false); };
+      grab(/readerImageOrigin[\\'":\s]*(https:\/\/image-[a-z0-9-]+\.jjaptoon\.net)/);
+      grab(/readerImageSourceOrigin[\\'":\s]*(https:\/\/[0-9a-f]{32}\.r2\.cloudflarestorage\.com)/i);
+      grab(/PIC_URL[\\'":\s,]*(https:\/\/image-[a-z0-9-]+\.jjaptoon\.net)/);
+      const m2 = html.match(RAW_HOST_RE);
+      if (m2) addHost('https://' + m2[0], false);
+    } catch (e) {}
   }
 
-  function rawUrlFor(u) { // URL bersih (host CDN) untuk URL reader apa pun
-    resolveHost();
-    const p = rawPath(u);
-    if (!p || !RAW_HOST) return null;
-    const pathOnly = p.replace(/^https?:\/\/[^/]+/, ''); // buang origin bila ada
-    return 'https://' + RAW_HOST + pathOnly;
+  function rawUrlFor(cls) {
+    if (cls.type === 'rawDirect') return cls.url.toString();
+    const host = rawHostCandidates[0] || RAW_CANDIDATES[0];
+    return host + cls.rawPath + cls.url.search;
   }
 
-  function verifyFetchCors() {
-    if (FETCH_OK !== null || !realFetch) return;
-    const sample = document.querySelector('img[src*="/_reader/"][src*="/prod-obj/"]');
-    if (!sample) return;
-    const target = rawUrlFor(sample.getAttribute('src') || sample.currentSrc || '');
-    if (!target) return;
-    FETCH_OK = false; // asumsikan tidak boleh sampai terbukti
-    realFetch.call(window, target, { method: 'GET', credentials: 'omit' })
-      .then((r) => { FETCH_OK = r.ok && !/json|html|xml|text\//i.test((r.headers.get && r.headers.get('content-type')) || 'image/*'); })
-      .catch(() => { FETCH_OK = false; });
-    log('CORS check host raw:', target, '->', FETCH_OK ? 'ok' : 'blocked');
-  }
-
-  // ---- <img> re-host (jalur utama, bebas CORS) --------------------------------
-  function applyCssCrop(img, n, H, TH, C) {
-    if (!C || C <= 1 || !H || !TH) return;
-    // raw = gambar utuh; potong bagian ke-n via CSS (cover = skala ke box, crop vertikal).
-    img.style.objectFit = 'cover';
-    img.style.objectPosition = '0 ' + (((n * TH) / H) * 100).toFixed(4) + '%';
-  }
-
-  function rewriteImg(img, src) {
-    if (state.disabled || failed.has(src)) return;
-    let rec = imgTrack.get(img);
-    if (!rec) {
-      rec = { orig: src, reswaps: 0, done: false, busy: false };
-      imgTrack.set(img, rec);
-    } else if (rec.done) return;
-    // elemen sama dapat URL _reader lain (halaman baru di reader) -> mulai ulang tracking
-    if (src !== rec.orig && src.indexOf('/_reader/') !== -1 && !rec.busy) {
-      rec.orig = src; rec.reswaps = 0; rec.done = false; rec.raw = null;
-      img.removeAttribute('style'); // bersihkan crop yang lama
+  // ---------- klasifikasi URL fetch ----------
+  function classifyFetch(urlStr, origin) {
+    let u;
+    try { u = new URL(urlStr, location.href); } catch (e) { return null; }
+    const p = u.pathname;
+    if (p.startsWith('/_reader/')) {
+      const m = p.match(READER_RE);
+      if (!m) return null;
+      const rawPath = m[2];
+      if (!PROD_OBJ_RE.test(rawPath)) return null; // bukan asset S3
+      if (!AMZ_RE.test(u.search)) return null;     // tak bertanda tangan
+      const kind = m[1]; // 'info' | 'tile/N' | undefined
+      if (kind === 'info') return { type: 'info', rawPath, url: u };
+      const tileM = kind ? kind.match(/^tile\/(\d+)$/) : null;
+      const tileN = tileM ? Number(tileM[1]) : 0;
+      // slice multi-tile tak bisa diganti byte penuh -> lewatkan
+      if (tileN > 0) {
+        const c = counts.get(rawPath);
+        if (c && c > 1) return null;
+      }
+      return { type: tileN === 0 ? 'full' : 'tile', rawPath, url: u };
     }
-    if (rec.done || !src || src.indexOf('/_reader/') === -1) return;
-    const raw = rawUrlFor(src);
-    if (!raw) return;
-    rec.raw = raw;
-    const doSwap = () => {
-      img.setAttribute('src', raw);
-      log('img re-host', src, '->', raw);
-    };
-    rec.busy = true;
-    doSwap();
-    // crop CSS hanya bila info bilang multi-tile
-    getInfo(infoFromTile(src)).then((info) => {
-      if (rec.done || img.getAttribute('src') !== raw) return;
-      applyCssCrop(img, +TILE_RE.exec(src)[1], info.height, info.tileHeight, info.count);
-    }).catch(() => {});
-    rec.busy = false;
+    // fetch lintas-origin langsung ke host raw (fallback mentah situs)
+    if (origin && u.origin !== origin && RAW_HOST_RE.test(u.hostname)) {
+      if (PROD_OBJ_RE.test(p) && AMZ_RE.test(u.search)) {
+        addHost(u.origin, true); // host asal signature = prioritas tertinggi
+        return { type: 'rawDirect', rawPath: p, url: u };
+      }
+    }
+    return null;
   }
 
-  // Observer: bila reader mengganti src img yang sudah kita re-host (blob/URL lama),
-  // kembalikan ke raw (maks. MAX_RESWAP kali per img, setelah itu pasrah).
-  function enforceImg(img) {
-    const rec = imgTrack.get(img);
-    if (!rec || rec.done || !rec.raw) return;
-    const cur = img.getAttribute('src') || '';
-    if (cur === rec.raw) return;
-    if (cur === rec.orig && !cur.startsWith('blob:')) return; // kondisi awal / reverted
-    if (++rec.reswaps > MAX_RESWAP) {
-      rec.done = true;
-      warnOnce('reswap:' + cur.slice(0, 60), 'reader mengunci tampilan lama; img ini tetap watermarked');
+  // ---------- balas dari core ----------
+  window.addEventListener('message', (ev) => {
+    const d = ev && ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.__jj === 3) { // pong
+      if (!coreAlive) log('core v' + (d.v || '?') + ' terdeteksi — swap aktif');
+      coreAlive = true;
+      coreVersion = d.v || '';
       return;
     }
-    log('reader menukar src, dipaksa ulang ke raw', cur, '->', rec.raw);
-    img.setAttribute('src', rec.raw);
-  }
-
-  // raw gagal dimuat -> kembalikan ke URL asli (ber-watermark) agar tetap tampil.
-  function revertImg(img) {
-    const rec = imgTrack.get(img);
-    if (!rec) return;
-    rec.done = true;
-    failed.add(rec.orig);
-    if (img.style.objectFit) img.style.objectFit = '';
-    if (img.style.objectPosition) img.style.objectPosition = '';
-    img.setAttribute('src', rec.orig);
-    noteFail();
-    log('revert img ke URL asli', rec.orig);
-  }
-
-  document.addEventListener('error', (e) => {
-    const t = e.target;
-    if (!t || t.tagName !== 'IMG') return;
-    const rec = imgTrack.get(t);
-    if (!rec || rec.done) return;
-    const cur = t.getAttribute('src') || '';
-    // hanya revert bila yang gagal adalah src alternatif (raw), bukan URL asli
-    if (cur && cur !== rec.orig) revertImg(t);
-  }, true);
-  document.addEventListener('load', (e) => {
-    const t = e.target;
-    if (t && t.tagName === 'IMG' && imgTrack.has(t) && t.getAttribute('src') === imgTrack.get(t).raw) state.ok++;
-  }, true);
-
-  function noteFail() {
-    state.fail++;
-    if (!state.disabled && state.fail >= MAX_FAIL && state.ok === 0) {
-      state.disabled = true;
-      console.warn('[jjaptoon-nowm] cara bersih selalu gagal -> skrip dimatikan, situs dimuat normal.');
+    if (d.__jj !== 2) return;
+    const h = pending.get(d.id);
+    if (!h) return;
+    pending.delete(d.id);
+    clearTimeout(h.t);
+    if (d.ok && d.buf instanceof ArrayBuffer) {
+      failStreak = 0;
+      h.resolve(d.buf);
+    } else {
+      failStreak++;
+      if (failStreak >= MAX_FAIL) {
+        failPausedUntil = Date.now() + PAUSE_MS;
+        failStreak = 0;
+        log('core gagal ' + MAX_FAIL + 'x beruntun — jeda ' + PAUSE_MS / 1000 + ' dtk (situs tetap jalan, watermarked)');
+      }
+      const e = new Error('core HTTP ' + (d.status || 0));
+      e.status = d.status || 0;
+      h.reject(e);
     }
-  }
+  }, false);
 
-  // ---- info (tetap same-origin, selalu boleh) ---------------------------------
-  const infoCache = new Map();
-  function getInfo(infoUrl) {
-    const key = infoUrl;
-    let p = infoCache.get(key);
-    if (p) return p;
-    p = (realFetch || fetch).call(window, infoUrl).then((r) => {
-      if (!r.ok) throw new Error('info HTTP ' + r.status);
-      return r.json();
-    });
-    p.catch(() => infoCache.delete(key));
-    infoCache.set(key, p);
-    while (infoCache.size > 500) infoCache.delete(infoCache.keys().next().value);
-    return p;
-  }
-
-  // ---- fetch wrapper (hanya efektif bila CORS host raw terbuka) ----------------
-  async function buildTileResponse(url) {
-    const info = await getInfo(infoFromTile(url));
-    const raw = rawUrlFor(url);
-    if (!raw) throw new Error('host raw belum diketahui');
-    const r = await realFetch.call(window, raw, { credentials: 'omit' });
-    if (!r.ok) throw new Error('raw HTTP ' + r.status);
-    if (info.count <= 1) return r; // tile/0 = halaman utuh -> langsung raw
-    // multi-tile: potong di canvas (membutuhkan CORS raw, jadi jalur ini hanya hidup di origin yang diizinkan)
-    const bmp = await createImageBitmap(await r.blob());
-    const W = info.width, H = info.height, TH = info.tileHeight, n = +TILE_RE.exec(url)[1];
-    if (!(W > 0 && H > 0 && TH > 0 && n >= 0 && n < info.count)) throw new Error('info tidak valid');
-    const scale = bmp.width / W;
-    const y0 = n * TH, th = Math.min(TH, H - y0);
-    const c = document.createElement('canvas');
-    c.width = W; c.height = th;
-    c.getContext('2d').drawImage(bmp, 0, y0 * scale, bmp.width, Math.min(th * scale, bmp.height - y0 * scale), 0, 0, W, th);
-    const blob = await new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('toBlob gagal (canvas ter-taint/CORS)'))), 'image/webp', 0.92));
-    return new Response(blob, { status: 200, headers: { 'content-type': blob.type || 'image/webp' } });
-  }
-
-  function withTimeout(p, ms) {
-    return new Promise((res, rej) => {
-      const t = setTimeout(() => rej(new Error('timeout ' + ms + 'ms')), ms);
-      p.then((v) => { clearTimeout(t); res(v); }, (e) => { clearTimeout(t); rej(e); });
+  function coreFetch(url, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const id = ++seq;
+      const t = setTimeout(() => {
+        pending.delete(id);
+        const e = new Error('core timeout');
+        e.status = 0;
+        reject(e);
+      }, timeoutMs || CORE_TIMEOUT);
+      pending.set(id, { resolve, reject, t });
+      try { window.postMessage({ __jj: 1, id, url }, '*'); }
+      catch (e) { clearTimeout(t); pending.delete(id); reject(e); }
     });
   }
 
-  function wrapFetch() {
-    const origFetch = window.fetch;
-    if (typeof origFetch !== 'function' || origFetch.__jjWrapped) return;
-    realFetch = origFetch;
+  // ---------- bangun Response bersih ----------
+  function buildResponse(buf) {
+    const b = new Uint8Array(buf);
+    let ct = 'application/octet-stream';
+    if (b[0] === 0xFF && b[1] === 0xD8) ct = 'image/jpeg';
+    else if (b[0] === 0x89 && b[1] === 0x50) ct = 'image/png';
+    else if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46) ct = 'image/webp';
+    else if (b[0] === 0x47 && b[1] === 0x49) ct = 'image/gif';
+    return new Response(buf, {
+      status: 200,
+      statusText: 'OK',
+      headers: { 'Content-Type': ct, 'Cache-Control': 'no-store' }
+    });
+  }
 
-    const wrapped = function (input, init) {
-      const self = this;
-      const args = arguments;
-      const url = typeof input === 'string' ? input : (input && (input.href || input.url));
-      if (typeof url !== 'string' || url.indexOf('/_reader/') === -1 || url.indexOf('/prod-obj/') === -1) {
-        return origFetch.apply(self, args);
-      }
-      const isGet = !(input && input.method && input.method !== 'GET') && !(init && init.method && init.method !== 'GET');
-
-      if (INFO_RE.test(url)) return origFetch.apply(self, args); // metadata JSON, biarkan
-      if (!isGet) return origFetch.apply(self, args);
-
-      // jalur fetch-rebuild hanya dijalankan bila CORS raw terbukti terbuka
-      if (TILE_RE.test(url) && !failed.has(url) && FETCH_OK === true && !state.disabled) {
-        return withTimeout(buildTileResponse(url), TILE_TIMEOUT).then((r) => {
-          state.ok++;
-          log('tile fetch dibangun dari raw', url);
-          return r;
-        }, (err) => {
-          warnOnce('tile:' + (err && err.message), 'tile asli dipakai (watermark tetap ada):', err && err.message);
-          failed.add(url);
-          noteFail();
-          return origFetch.apply(self, args);
-        });
-      }
-      // bila CORS belum terbukti / blocked: fetch asli berjalan (tile ber-watermark),
-      // tapi tampilan tetap dibersihkan lewat re-host <img> di atas.
-      return origFetch.apply(self, args);
+  // ---------- wrap fetch ----------
+  const origFetch = window.fetch ? window.fetch.bind(window) : null;
+  if (origFetch) {
+    window.fetch = function (input, init) {
+      try {
+        const method = init && init.method ? String(init.method)
+          : (input && input instanceof Request ? input.method : 'get');
+        const isGet = method.toLowerCase() === 'get';
+        const urlStr = typeof input === 'string' ? input
+          : (input instanceof Request ? input.url : String(input));
+        if (isGet && coreAlive && Date.now() > failPausedUntil) {
+          scanHostsFromPage();
+          const cls = classifyFetch(urlStr, location.origin);
+          if (cls) {
+            if (cls.type === 'info') {
+              // JSON metadata: biarkan, tapi catat jumlah tile per path
+              const p = origFetch(input, init);
+              p.then((r) => {
+                try {
+                  r.clone().json().then((j) => {
+                    const c = j && Number(j.count);
+                    if (Number.isSafeInteger(c) && c > 0) {
+                      if (c > 1) counts.set(cls.rawPath, c);
+                      else counts.delete(cls.rawPath);
+                    }
+                  }).catch(() => {});
+                } catch (e) {}
+              }).catch(() => {});
+              return p;
+            }
+            if (perPathFail.get(cls.rawPath) >= PER_PATH_MAX) {
+              return origFetch(input, init); // blacklist path ini sesi ini
+            }
+            const attempt = (cls2) => {
+              const raw = rawUrlFor(cls2);
+              log('swap', cls2.type, raw.slice(0, 90));
+              return coreFetch(raw, CORE_TIMEOUT).then(
+                (buf) => buildResponse(buf),
+                (err) => {
+                  const st = err && err.status;
+                  if ((st === 403 || st === 401 || st === 0) && rawHostCandidates.length > 1) {
+                    const failed = rawHostCandidates.shift();
+                    rawHostCandidates.push(failed);
+                    return coreFetch(rawUrlFor(cls2), CORE_TIMEOUT).then(
+                      (buf2) => buildResponse(buf2),
+                      () => null // ke fallback
+                    );
+                  }
+                  return null; // ke fallback
+                }
+              );
+            };
+            const p = attempt(cls).then((resp) => {
+              if (resp) { perPathFail.set(cls.rawPath, 0); return resp; }
+              const n = (perPathFail.get(cls.rawPath) || 0) + 1;
+              perPathFail.set(cls.rawPath, n);
+              log('swap gagal, pakai respons asli (watermarked)', cls.rawPath.slice(0, 60));
+              return origFetch(input, init); // fallback: situs tetap jalan
+            });
+            return p;
+          }
+        }
+      } catch (e) { log('wrap error', e && e.message); }
+      return origFetch(input, init);
     };
-    wrapped.__jjWrapped = true;
-    window.fetch = wrapped;
-    log('fetch wrapped');
+    log('fetch di-wrap, menunggu core…');
+  } else {
+    log('window.fetch belum ada di document-start (tidak biasa)');
   }
 
-  // ---- sweep + observer ---------------------------------------------------------
-  function sweep() {
-    if (state.disabled) return;
-    document.querySelectorAll('img[src*="/_reader/"][src*="/prod-obj/"]').forEach((img) => {
-      const src = img.getAttribute('src');
-      const rec = imgTrack.get(img);
-      if (rec && rec.raw && img.getAttribute('src') === rec.raw) {
-        state.ok = Math.max(state.ok, 1);
-        return;
-      }
-      rewriteImg(img, src);
-    });
-    verifyFetchCors();
-  }
+  // ---------- ping core ----------
+  const ping = () => { try { window.postMessage({ __jj: 0, v: VERSION }, '*'); } catch (e) {} };
+  ping();
+  let pings = 0;
+  const fastPing = setInterval(() => { ping(); if (++pings >= 10) clearInterval(fastPing); }, 1000);
+  setInterval(ping, 10000);
 
-  const obs = new MutationObserver((muts) => {
-    for (const m of muts) {
-      if (m.type === 'attributes') {
-        const t = m.target;
-        if (t && t.tagName === 'IMG') {
-          if (m.attributeName === 'src' && imgTrack.has(t) && !imgTrack.get(t).busy) enforceImg(t);
-          else if (t.getAttribute && (t.getAttribute('src') || '').indexOf('/_reader/') === 0) rewriteImg(t, t.getAttribute('src'));
+  // ---------- overlay watermark DOM ----------
+  function injectHideStyle() {
+    const el = document.createElement('style');
+    el.textContent = '.reader-watermark{display:none!important}';
+    (document.head || document.documentElement).appendChild(el);
+  }
+  if (document.head || document.readyState !== 'loading') injectHideStyle();
+  else document.addEventListener('DOMContentLoaded', injectHideStyle, { once: true });
+
+  // ---------- legacy img re-host (build SSR lama yang masih render <img>) ----------
+  const imgSwaps = new WeakMap();
+  function rehostSrc(src) {
+    if (!src || src.indexOf('/_reader/') === -1) return null;
+    const cls = classifyFetch(src, location.origin);
+    if (!cls || cls.type === 'info' || cls.type === 'tile') return null;
+    return rawUrlFor(cls);
+  }
+  function applyImgClean(img) {
+    let src = img.getAttribute('src') || '';
+    const st = imgSwaps.get(img) || { n: 0, orig: '' };
+    const cleaned = rehostSrc(src);
+    if (cleaned && cleaned !== src) {
+      if (st.n >= IMG_MAX_SWAP) return;
+      st.n++;
+      st.orig = img.currentSrc || src;
+      imgSwaps.set(img, st);
+      const onError = () => {
+        const s2 = imgSwaps.get(img);
+        if (s2 === st && st.orig) {
+          log('img raw gagal, kembali watermarked', st.orig.slice(0, 60));
+          img.src = st.orig;
         }
-      } else if (m.type === 'childList') {
-        for (const n of m.addedNodes) {
-          if (n.nodeType !== 1) continue;
-          if (n.tagName === 'IMG' && (n.getAttribute('src') || '').indexOf('/_reader/') === 0) rewriteImg(n, n.getAttribute('src'));
-          else if (n.querySelectorAll) n.querySelectorAll('img[src*="/_reader/"]').forEach((i) => rewriteImg(i, i.getAttribute('src')));
-        }
-      }
+      };
+      img.addEventListener('error', onError, { once: false });
+      img.src = cleaned;
     }
+    // srcset (build lama dengan varian 720w/1080w)
+    let ss = img.getAttribute('srcset') || '';
+    if (ss.indexOf('/_reader/') !== -1) {
+      const parts = ss.split(',').map((x) => {
+        const bits = x.trim().split(/\s+/);
+        const u = rehostSrc(bits[0]);
+        if (u) bits[0] = u;
+        return bits.join(' ');
+      });
+      img.setAttribute('srcset', parts.join(', '));
+    }
+  }
+  function watchImgs() {
+    document.querySelectorAll('img[data-reader-inline], .reader-image img, .reader img').forEach(applyImgClean);
+  }
+  let imgRaf = 0;
+  const imgObs = new MutationObserver(() => {
+    if (imgRaf) return;
+    imgRaf = requestAnimationFrame(() => { imgRaf = 0; watchImgs(); });
   });
-
-  function boot() {
-    resolveHost();
-    wrapFetch();
-    obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset'] });
-    sweep();
-    document.addEventListener('DOMContentLoaded', sweep, { once: true });
-    setInterval(sweep, 2500);
-    console.log('[jjaptoon-nowm] aktif v3.6 (host raw: ' + RAW_HOST + ', DEBUG=' + DEBUG + ')');
-  }
-
-  if (document.documentElement) boot();
-  else {
-    const w = new MutationObserver(() => {
-      if (document.documentElement) { w.disconnect(); boot(); }
+  const startImgWatch = () => {
+    scanHostsFromPage(true); // HTML kini lengkap — pindai ulang config
+    watchImgs();
+    imgObs.observe(document.documentElement, {
+      childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset']
     });
-    w.observe(document, { childList: true });
-  }
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', startImgWatch, { once: true });
+  else startImgWatch();
+
+  log('shim v' + VERSION + ' aktif (perlu skrip core agar byte bersih terkirim)');
 })();

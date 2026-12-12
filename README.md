@@ -1,29 +1,41 @@
-# jjaptoon-anti-watermark
+# JJaptoon Anti-Watermark
 
-A [Tampermonkey] userscript that removes the site watermark from reader images on Jjaptoon.
+Tampermonkey script(s) that remove the watermark (site logo) baked into comic
+reader images on `prod.jjaptoonXXX.com`.
 
-[Tampermonkey]: https://www.tampermonkey.net/
+## Files
 
-## What it does
+| File | Role |
+|---|---|
+| `jjaptoon-anti-watermark.user.js` | **Shim** (page context) — intercepts the reader's watermarked image fetches and swaps them for clean bytes |
+| `jjaptoon-anti-watermark-core.user.js` | **Core** (isolated context) — fetches the clean bytes from the image CDN via extension XHR (no CORS limit) and hands them back to the shim |
 
-The Jjaptoon reader serves images through an endpoint that bakes the site logo into the picture bytes. This script fetches the original image in the background, rebuilds the reader tiles from it in your browser, and displays them without the watermark. If anything fails, it quietly falls back to the normal (watermarked) images so the site keeps working.
-
-Nothing else on the site is modified; the script only affects how reader pages look.
+Both scripts are required; each auto-updates independently via its `@updateURL`.
 
 ## Install
 
-1. Install [Tampermonkey](https://www.tampermonkey.net/) (Chrome/Edge/Firefox).
-2. Open this link in your browser and confirm the install:
-   <https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark.user.js>
+1. `https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark.user.js`
+2. `https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark-core.user.js`
 
-## Automatic updates
+Enable both in Tampermonkey. (Existing installs of the shim auto-update in place.)
 
-The script registers its `@updateURL` and `@downloadURL`, so Tampermonkey checks for new versions automatically and updates it in place. You do not need to re-install.
+## How it works
 
-## Disabling
+The reader displays server-side watermarked images (the logo is composited by
+the image pipeline). The clean originals live on a separate CDN host, but that
+host only allows browser CORS requests from older site origins — so a plain
+page script cannot `fetch()` them on the current domain. The core script runs
+in the extension context, where CORS does not apply; the shim (page context)
+intercepts the reader's own image fetches and substitutes the clean bytes.
+If the core is missing or failing, the reader simply shows the watermarked
+images — the site keeps working normally.
 
-Toggle the script off in Tampermonkey, or set `DEBUG`/install state as you normally would. The script also self-disables on a reader page if the clean path is unreachable, to avoid breaking the reader.
+## Troubleshooting
 
-## License
-
-MIT
+- Open the DevTools console on a reader page and look for `[jjaptoon-nowm]` lines:
+  - `shim v… aktif` … `core v… terdeteksi — swap aktif` → clean path is up.
+  - `swap full https://image-…` → a clean image was delivered.
+  - `swap gagal, pakai respons asli` → core fetch failed (the reader falls back to watermarked); share the console log.
+- The site domain rotates (`prod.jjaptoon009` / `010` / …). The scripts cover
+  the known set plus a generic include, and the clean-image host is read from
+  the page config on each load, so rotations are handled automatically.
