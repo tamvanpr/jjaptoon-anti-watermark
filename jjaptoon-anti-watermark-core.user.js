@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JJaptoon Anti-Watermark Core
 // @namespace    agora.local
-// @version      3.7.0
+// @version      3.7.1
 // @description  Companion for "JJaptoon Anti-Watermark" (shim). Fetches clean image bytes from the Jjaptoon CDN through an extension XHR (no CORS limit), then hands the bytes back to the page script. Both scripts are required for the watermark removal to work.
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '3.7.0';
+  const VERSION = '3.7.1';
   const TAG = '[jjaptoon-nowm]';
   const TIMEOUT_MS = 25000;
 

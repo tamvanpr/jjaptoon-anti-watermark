@@ -36,6 +36,10 @@ images — the site keeps working normally.
   - `shim v… aktif` … `core v… terdeteksi — swap aktif` → clean path is up.
   - `swap full https://image-…` → a clean image was delivered.
   - `swap gagal, pakai respons asli` → core fetch failed (the reader falls back to watermarked); share the console log.
+  - `IDB cache dihapus: …` → the site's persisted image cache was cleared (normal, one-time; stale watermarked blobs no longer shortcut the clean path).
+- The first image after a clean swap can take a moment to appear (bytes are pulled
+  through the extension XHR, a few MB for large pages) — a brief broken-image
+  flicker is expected, not an error.
 - The site domain rotates (`prod.jjaptoon009` / `010` / …). The scripts cover
   the known set plus a generic include, and the clean-image host is read from
   the page config on each load, so rotations are handled automatically.

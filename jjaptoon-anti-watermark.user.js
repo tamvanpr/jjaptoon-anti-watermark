@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JJaptoon Anti-Watermark
 // @namespace    agora.local
-// @version      3.7.0
-// @description  Remove the Jjaptoon reader watermark. v3.7: reader now renders images through a same-origin watermarked fetch (blob pipeline) while the clean CDN host only allows CORS from older site origins. This shim (page context) swaps watermarked /_reader fetch responses for clean bytes delivered by the companion core script (extension XHR, no CORS limit). Install BOTH this script and jjaptoon-anti-watermark-core.user.js
+// @version      3.7.1
+// @description  Remove the Jjaptoon reader watermark. v3.7: reader now renders images through a same-origin watermarked fetch (blob pipeline) while the clean CDN host only allows CORS from older site origins. This shim (page context) swaps watermarked /_reader fetch responses for clean bytes delivered by the companion core script (extension XHR, no CORS limit). v3.7.1: also wipes the site's persisted IndexedDB image cache (watermarked blobs from pre-fix visits, which bypass the fetch entirely). Install BOTH this script and jjaptoon-anti-watermark-core.user.js
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark.user.js
@@ -24,7 +24,7 @@
   if (window.__jjNowmShim) return; // cegah dobel inject skrip yang sama
   window.__jjNowmShim = true;
 
-  const VERSION = '3.7.0';
+  const VERSION = '3.7.1';
   const TAG = '[jjaptoon-nowm]';
   const CORE_TIMEOUT = 25000;   // dtk, tunggu balasan core
   const MAX_FAIL = 6;           // core gagal beruntun -> jeda sementara
@@ -241,6 +241,38 @@
     log('fetch di-wrap, menunggu core…');
   } else {
     log('window.fetch belum ada di document-start (tidak biasa)');
+  }
+
+  // ---------- hapus cache gambar IndexedDB situs (blob watermarked lama) ----------
+  // Pipeline reader MENGECEK CACHE IDB SEBELUM fetch: jika ada entri lama (dari
+  // kunjungan pra-fix), gambar ditampilkan tanpa lewat fetch sama sekali ->
+  // swap tak sempat berjalan. Hapus DB-nya di document-start; situs membukanya
+  // on-demand setelah skrip jalan. Setelah swap aktif, entri baru berisi byte
+  // bersih, sehingga cache-nya aman lagi.
+  const IDB_KNOWN = ['cartoon-img-cache'];
+  function idbDelete(name) {
+    return new Promise((res) => {
+      try {
+        const rq = indexedDB.deleteDatabase(name);
+        rq.onsuccess = () => { log('IDB cache dihapus:', name); res(true); };
+        rq.onblocked = () => { log('IDB delete tertahan (tab lain masih buka situs?):', name); res(false); }
+        rq.onerror = () => res(false);
+      } catch (e) { res(false); }
+    });
+  }
+  if ('indexedDB' in window && indexedDB.deleteDatabase) {
+    (async () => {
+      for (const n of IDB_KNOWN) await idbDelete(n);
+      if (typeof indexedDB.databases === 'function') {
+        try {
+          const dbs = await indexedDB.databases();
+          for (const d of dbs) {
+            if (!d || !d.name || IDB_KNOWN.indexOf(d.name) !== -1) continue;
+            if (/cartoon|watermark|img-?cache/i.test(d.name)) await idbDelete(d.name);
+          }
+        } catch (e) {}
+      }
+    })();
   }
 
   // ---------- ping core ----------
