@@ -40,6 +40,11 @@ images — the site keeps working normally.
 - The first image after a clean swap can take a moment to appear (bytes are pulled
   through the extension XHR, a few MB for large pages) — a brief broken-image
   flicker is expected, not an error.
+- Current builds render the first pages as server-signed `<img>` tags and inline
+  the very first page as a watermarked `data:` webp. The shim re-hosts both to
+  the clean CDN with CORS disabled for the element (`crossorigin` removed).
+  If you see the logo on only the first few pages, the scripts are out of date:
+  restart the browser/app so Tampermonkey pulls the latest versions.
 - The site domain rotates (`prod.jjaptoon009` / `010` / …). The scripts cover
   the known set plus a generic include, and the clean-image host is read from
   the page config on each load, so rotations are handled automatically.

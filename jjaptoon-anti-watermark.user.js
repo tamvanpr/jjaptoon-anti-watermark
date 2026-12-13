@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JJaptoon Anti-Watermark
 // @namespace    agora.local
-// @version      3.7.1
-// @description  Remove the Jjaptoon reader watermark. v3.7: reader now renders images through a same-origin watermarked fetch (blob pipeline) while the clean CDN host only allows CORS from older site origins. This shim (page context) swaps watermarked /_reader fetch responses for clean bytes delivered by the companion core script (extension XHR, no CORS limit). v3.7.1: also wipes the site's persisted IndexedDB image cache (watermarked blobs from pre-fix visits, which bypass the fetch entirely). Install BOTH this script and jjaptoon-anti-watermark-core.user.js
+// @version      3.7.2
+// @description  Remove the Jjaptoon reader watermark. v3.7: reader now renders images through a same-origin watermarked fetch (blob pipeline) while the clean CDN host only allows CORS from older site origins. This shim (page context) swaps watermarked /_reader fetch responses for clean bytes delivered by the companion core script (extension XHR, no CORS limit). v3.7.1: also wipes the site's persisted IndexedDB image cache (watermarked blobs from pre-fix visits, which bypass the fetch entirely). v3.7.2: SSR <img> re-host now drops the crossorigin attribute (the raw host's CORS allowlist only covers old origins, so a CORS-mode <img> would fail on new domains) and swaps the inlined first page (data: webp) via the SSR preload signed URL. Install BOTH this script and jjaptoon-anti-watermark-core.user.js
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark.user.js
@@ -24,7 +24,7 @@
   if (window.__jjNowmShim) return; // cegah dobel inject skrip yang sama
   window.__jjNowmShim = true;
 
-  const VERSION = '3.7.1';
+  const VERSION = '3.7.2';
   const TAG = '[jjaptoon-nowm]';
   const CORE_TIMEOUT = 25000;   // dtk, tunggu balasan core
   const MAX_FAIL = 6;           // core gagal beruntun -> jeda sementara
@@ -291,8 +291,43 @@
   if (document.head || document.readyState !== 'loading') injectHideStyle();
   else document.addEventListener('DOMContentLoaded', injectHideStyle, { once: true });
 
-  // ---------- legacy img re-host (build SSR lama yang masih render <img>) ----------
+  // ---------- img re-host (build SSR: <img> bertanda tangan + halaman pertama inline) ----------
+  // Build SSR terkini merender <img src="/_reader/{w}/tile/0/…"> (S3-signed)
+  // dengan crossorigin="anonymous". Host raw punya CORS-allowlist yang hanya
+  // mencakup origin lama (009): di domain baru (010+) <img> raw mode-CORS
+  // DIBLOK -> error -> fallback watermarked. Fix: buang atribut crossorigin
+  // (mode no-cors: menampilkan gambar tak butuh CORS).
+  // Halaman pertama di-inline sebagai data: webp (komposit watermarked);
+  // JPEG bersihnya diambil dari URL signed di <link rel=preload> SSR.
   const imgSwaps = new WeakMap();
+  const preloadRaw = new Map(); // basename (001.jpg) -> raw URL
+  function buildPreloadMap() {
+    try {
+      const links = document.querySelectorAll('link[rel="preload"][href*="/_reader/"]');
+      links.forEach((l) => {
+        const cands = [l.getAttribute('href')];
+        const iss = l.getAttribute('imagesrcset') || '';
+        if (iss) iss.split(',').forEach((s) => cands.push(s.trim().split(/\s+/)[0]));
+        cands.forEach((u) => {
+          if (!u || u.indexOf('/_reader/') === -1) return;
+          const cls = classifyFetch(u, location.origin);
+          if (!cls || cls.type === 'info' || cls.type === 'tile') return;
+          const m = u.split('?')[0].match(/\/([^\/]+)$/);
+          if (m) {
+            try { preloadRaw.set(decodeURIComponent(m[1]).toLowerCase(), rawUrlFor(cls)); }
+            catch (e) { preloadRaw.set(m[1].toLowerCase(), rawUrlFor(cls)); }
+          }
+        });
+      });
+    } catch (e) {}
+  }
+  function inlineRawFor(key) {
+    if (!key) return null;
+    let name = '';
+    try { name = decodeURIComponent(key.split('/').pop()).toLowerCase(); }
+    catch (e) { name = key.split('/').pop().toLowerCase(); }
+    return preloadRaw.get(name) || null;
+  }
   function rehostSrc(src) {
     if (!src || src.indexOf('/_reader/') === -1) return null;
     const cls = classifyFetch(src, location.origin);
@@ -302,6 +337,28 @@
   function applyImgClean(img) {
     let src = img.getAttribute('src') || '';
     const st = imgSwaps.get(img) || { n: 0, orig: '' };
+    if (src.indexOf('data:') === 0) {
+      // halaman pertama (inline watermarked): ganti dengan JPEG bersih
+      const raw = inlineRawFor(img.getAttribute('data-reader-key'));
+      if (raw) {
+        if (st.n >= IMG_MAX_SWAP) return;
+        st.n++;
+        st.orig = src;
+        imgSwaps.set(img, st);
+        const onErr = () => {
+          const s2 = imgSwaps.get(img);
+          if (s2 === st && st.orig) {
+            img.setAttribute('crossorigin', 'anonymous');
+            img.src = st.orig;
+          }
+        };
+        img.addEventListener('error', onErr);
+        img.removeAttribute('crossorigin');
+        img.src = raw;
+        log('swap inline ->', raw.slice(0, 80));
+      }
+      return;
+    }
     const cleaned = rehostSrc(src);
     if (cleaned && cleaned !== src) {
       if (st.n >= IMG_MAX_SWAP) return;
@@ -312,13 +369,15 @@
         const s2 = imgSwaps.get(img);
         if (s2 === st && st.orig) {
           log('img raw gagal, kembali watermarked', st.orig.slice(0, 60));
+          img.setAttribute('crossorigin', 'anonymous'); // versi asli mode-CORS
           img.src = st.orig;
         }
       };
       img.addEventListener('error', onError, { once: false });
+      img.removeAttribute('crossorigin'); // host raw: mode no-cors
       img.src = cleaned;
     }
-    // srcset (build lama dengan varian 720w/1080w)
+    // srcset (varian 720w/1080w)
     let ss = img.getAttribute('srcset') || '';
     if (ss.indexOf('/_reader/') !== -1) {
       const parts = ss.split(',').map((x) => {
@@ -331,6 +390,7 @@
     }
   }
   function watchImgs() {
+    buildPreloadMap();
     document.querySelectorAll('img[data-reader-inline], .reader-image img, .reader img').forEach(applyImgClean);
   }
   let imgRaf = 0;
