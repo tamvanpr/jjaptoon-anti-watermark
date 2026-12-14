@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JJaptoon Anti-Watermark
 // @namespace    agora.local
-// @version      3.7.2
-// @description  Remove the Jjaptoon reader watermark. v3.7: reader now renders images through a same-origin watermarked fetch (blob pipeline) while the clean CDN host only allows CORS from older site origins. This shim (page context) swaps watermarked /_reader fetch responses for clean bytes delivered by the companion core script (extension XHR, no CORS limit). v3.7.1: also wipes the site's persisted IndexedDB image cache (watermarked blobs from pre-fix visits, which bypass the fetch entirely). v3.7.2: SSR <img> re-host now drops the crossorigin attribute (the raw host's CORS allowlist only covers old origins, so a CORS-mode <img> would fail on new domains) and swaps the inlined first page (data: webp) via the SSR preload signed URL. Install BOTH this script and jjaptoon-anti-watermark-core.user.js
+// @version      3.8.0
+// @description  Remove the Jjaptoon reader watermark. v3.8: the raw CDN host served with the reader signature now returns the same watermarked WebP as /_reader (verified live 2026-12-14), so clean bytes are obtained from /api/file/visitsign-signed URLs (original JPEGs, no Jjaptoon logo) delivered by the companion core script (isolated context: visitsign signing + GM_xmlhttpRequest). This shim (page context) intercepts watermarked /_reader fetches and SSR <img> tags and substitutes the clean bytes. Note: some titles carry a third-party watermark baked into the source files themselves — no URL path can remove that. Install BOTH this script and jjaptoon-anti-watermark-core.user.js (core v3.8.0+ required).
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark.user.js
@@ -24,60 +24,50 @@
   if (window.__jjNowmShim) return; // cegah dobel inject skrip yang sama
   window.__jjNowmShim = true;
 
-  const VERSION = '3.7.2';
+  const VERSION = '3.8.0';
   const TAG = '[jjaptoon-nowm]';
-  const CORE_TIMEOUT = 25000;   // dtk, tunggu balasan core
+  const CORE_TIMEOUT = 25000;   // ms, tunggu balasan core (sign + fetch)
   const MAX_FAIL = 6;           // core gagal beruntun -> jeda sementara
   const PAUSE_MS = 60000;
-  const PER_PATH_MAX = 3;       // path raw gagal 3x -> blacklist sesi ini
+  const PER_PATH_MAX = 3;       // key yang sama gagal 3x -> blacklist sesi ini
   const IMG_MAX_SWAP = 3;
 
-  const RAW_CANDIDATES = ['https://image-e9a3dae.jjaptoon.net'];
   const RAW_HOST_RE = /image-[a-z0-9-]+\.jjaptoon\.net/i;
   const PROD_OBJ_RE = /^\/prod-obj\/cartoon\/upload\/.+?\.(?:jpg|jpeg|png|webp|bmp|gif|avif)$/i;
   const AMZ_RE = /[?&]X-Amz-Signature=/;
   // /_reader/{w}[/r2][/info|tile/{n}][r2?]/prod-obj/...
   const READER_RE = /^\/_reader\/\d+(?:\/r2)?(?:\/(info|tile\/\d+))?(?:\/r2)?(\/prod-obj\/.*)$/;
 
-  let rawHostCandidates = RAW_CANDIDATES.slice();
-  let rawHostScanned = false;
   let coreAlive = false;
   let coreVersion = '';
+  let coreKeyWarned = false;
   let failStreak = 0;
   let failPausedUntil = 0;
-  const perPathFail = new Map(); // rawPath -> jumlah gagal
-  const counts = new Map();      // rawPath -> jumlah tile (dari /info)
-  const pending = new Map();     // id -> {resolve, reject, t}
+  const perKeyFail = new Map(); // key visitsign -> jumlah gagal
+  const counts = new Map();     // rawPath -> jumlah tile (dari /info)
+  const pending = new Map();    // id -> {resolve, reject, t}
   let seq = 0;
 
   const log = (...a) => { try { console.log(TAG, ...a); } catch (e) {} };
 
-  // ---------- deteksi host raw (byte bersih) ----------
-  function addHost(h, front) {
-    if (!h || rawHostCandidates.includes(h)) return;
-    if (front) { rawHostCandidates = [h].concat(rawHostCandidates.filter((x) => x !== h)); }
-    else rawHostCandidates.push(h);
+  // ---------- versi core: hanya core v3.8+ yang bisa signing visitsign ----------
+  function coreSupportsKeys() {
+    const m = /^(\d+)\.(\d+)/.exec(coreVersion || '');
+    if (!m) return false;
+    const major = Number(m[1]), minor = Number(m[2]);
+    return major > 3 || (major === 3 && minor >= 8);
+  }
+  function coreReady() {
+    return coreAlive && coreSupportsKeys() && Date.now() > failPausedUntil;
   }
 
-  function scanHostsFromPage(force) {
-    if (rawHostScanned && !force) return;
-    rawHostScanned = true;
-    try {
-      const html = document.documentElement ? document.documentElement.outerHTML : '';
-      if (!html) { rawHostScanned = false; return; }
-      const grab = (re) => { const m = html.match(re); if (m) addHost(m[1], false); };
-      grab(/readerImageOrigin[\\'":\s]*(https:\/\/image-[a-z0-9-]+\.jjaptoon\.net)/);
-      grab(/readerImageSourceOrigin[\\'":\s]*(https:\/\/[0-9a-f]{32}\.r2\.cloudflarestorage\.com)/i);
-      grab(/PIC_URL[\\'":\s,]*(https:\/\/image-[a-z0-9-]+\.jjaptoon\.net)/);
-      const m2 = html.match(RAW_HOST_RE);
-      if (m2) addHost('https://' + m2[0], false);
-    } catch (e) {}
-  }
-
-  function rawUrlFor(cls) {
-    if (cls.type === 'rawDirect') return cls.url.toString();
-    const host = rawHostCandidates[0] || RAW_CANDIDATES[0];
-    return host + cls.rawPath + cls.url.search;
+  // ---------- key visitsign dari hasil klasifikasi ----------
+  // rawPath: /prod-obj/cartoon/upload/… (ter-encode) -> "cartoon/upload/…" (ter-decode),
+  // bentuk persis yang dipakai situs untuk /api/file/visitsign.
+  function keyFor(cls) {
+    let p = cls.rawPath;
+    try { p = decodeURIComponent(p); } catch (e) { /* pakai bentuk encoded apa adanya */ }
+    return p.replace(/^\/prod-obj\//, '');
   }
 
   // ---------- klasifikasi URL fetch ----------
@@ -95,7 +85,7 @@
       if (kind === 'info') return { type: 'info', rawPath, url: u };
       const tileM = kind ? kind.match(/^tile\/(\d+)$/) : null;
       const tileN = tileM ? Number(tileM[1]) : 0;
-      // slice multi-tile tak bisa diganti byte penuh -> lewatkan
+      // slice multi-tile tak bisa diganti gambar utuh -> lewatkan
       if (tileN > 0) {
         const c = counts.get(rawPath);
         if (c && c > 1) return null;
@@ -105,7 +95,6 @@
     // fetch lintas-origin langsung ke host raw (fallback mentah situs)
     if (origin && u.origin !== origin && RAW_HOST_RE.test(u.hostname)) {
       if (PROD_OBJ_RE.test(p) && AMZ_RE.test(u.search)) {
-        addHost(u.origin, true); // host asal signature = prioritas tertinggi
         return { type: 'rawDirect', rawPath: p, url: u };
       }
     }
@@ -114,12 +103,18 @@
 
   // ---------- balas dari core ----------
   window.addEventListener('message', (ev) => {
+    if (ev.source !== window) return; // hanya frame yang sama
     const d = ev && ev.data;
     if (!d || typeof d !== 'object') return;
     if (d.__jj === 3) { // pong
+      const hadKeys = coreSupportsKeys();
       if (!coreAlive) log('core v' + (d.v || '?') + ' terdeteksi — swap aktif');
       coreAlive = true;
       coreVersion = d.v || '';
+      if (!hadKeys && coreSupportsKeys()) {
+        // core (baru) baru datang: coba lagi <img> yang ter-render sebelum core siap
+        try { watchImgs(); } catch (e) {}
+      }
       return;
     }
     if (d.__jj !== 2) return;
@@ -143,7 +138,8 @@
     }
   }, false);
 
-  function coreFetch(url, timeoutMs) {
+  // Core v3.8+: kirim key, core yang signing visitsign + fetch byte bersih.
+  function coreFetchKey(key, timeoutMs) {
     return new Promise((resolve, reject) => {
       const id = ++seq;
       const t = setTimeout(() => {
@@ -153,23 +149,25 @@
         reject(e);
       }, timeoutMs || CORE_TIMEOUT);
       pending.set(id, { resolve, reject, t });
-      try { window.postMessage({ __jj: 1, id, url }, '*'); }
+      try { window.postMessage({ __jj: 1, id, key }, '*'); }
       catch (e) { clearTimeout(t); pending.delete(id); reject(e); }
     });
   }
 
   // ---------- bangun Response bersih ----------
-  function buildResponse(buf) {
+  function mimeFor(buf) {
     const b = new Uint8Array(buf);
-    let ct = 'application/octet-stream';
-    if (b[0] === 0xFF && b[1] === 0xD8) ct = 'image/jpeg';
-    else if (b[0] === 0x89 && b[1] === 0x50) ct = 'image/png';
-    else if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46) ct = 'image/webp';
-    else if (b[0] === 0x47 && b[1] === 0x49) ct = 'image/gif';
+    if (b[0] === 0xFF && b[1] === 0xD8) return 'image/jpeg';
+    if (b[0] === 0x89 && b[1] === 0x50) return 'image/png';
+    if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46) return 'image/webp';
+    if (b[0] === 0x47 && b[1] === 0x49) return 'image/gif';
+    return 'application/octet-stream';
+  }
+  function buildResponse(buf) {
     return new Response(buf, {
       status: 200,
       statusText: 'OK',
-      headers: { 'Content-Type': ct, 'Cache-Control': 'no-store' }
+      headers: { 'Content-Type': mimeFor(buf), 'Cache-Control': 'no-store' }
     });
   }
 
@@ -183,8 +181,7 @@
         const isGet = method.toLowerCase() === 'get';
         const urlStr = typeof input === 'string' ? input
           : (input instanceof Request ? input.url : String(input));
-        if (isGet && coreAlive && Date.now() > failPausedUntil) {
-          scanHostsFromPage();
+        if (isGet) {
           const cls = classifyFetch(urlStr, location.origin);
           if (cls) {
             if (cls.type === 'info') {
@@ -203,36 +200,27 @@
               }).catch(() => {});
               return p;
             }
-            if (perPathFail.get(cls.rawPath) >= PER_PATH_MAX) {
-              return origFetch(input, init); // blacklist path ini sesi ini
-            }
-            const attempt = (cls2) => {
-              const raw = rawUrlFor(cls2);
-              log('swap', cls2.type, raw.slice(0, 90));
-              return coreFetch(raw, CORE_TIMEOUT).then(
-                (buf) => buildResponse(buf),
-                (err) => {
-                  const st = err && err.status;
-                  if ((st === 403 || st === 401 || st === 0) && rawHostCandidates.length > 1) {
-                    const failed = rawHostCandidates.shift();
-                    rawHostCandidates.push(failed);
-                    return coreFetch(rawUrlFor(cls2), CORE_TIMEOUT).then(
-                      (buf2) => buildResponse(buf2),
-                      () => null // ke fallback
-                    );
-                  }
-                  return null; // ke fallback
+            if (coreReady()) {
+              const key = keyFor(cls);
+              if ((perKeyFail.get(key) || 0) >= PER_PATH_MAX) {
+                return origFetch(input, init); // blacklist key ini sesi ini
+              }
+              log('swap visitsign', cls.type, key.slice(0, 80));
+              const p = coreFetchKey(key, CORE_TIMEOUT).then(
+                (buf) => { perKeyFail.set(key, 0); return buildResponse(buf); },
+                () => {
+                  const n = (perKeyFail.get(key) || 0) + 1;
+                  perKeyFail.set(key, n);
+                  log('swap gagal, pakai respons asli (watermarked)', key.slice(0, 60));
+                  return origFetch(input, init); // fallback: situs tetap jalan
                 }
               );
-            };
-            const p = attempt(cls).then((resp) => {
-              if (resp) { perPathFail.set(cls.rawPath, 0); return resp; }
-              const n = (perPathFail.get(cls.rawPath) || 0) + 1;
-              perPathFail.set(cls.rawPath, n);
-              log('swap gagal, pakai respons asli (watermarked)', cls.rawPath.slice(0, 60));
-              return origFetch(input, init); // fallback: situs tetap jalan
-            });
-            return p;
+              return p;
+            }
+            if (coreAlive && !coreSupportsKeys() && !coreKeyWarned) {
+              coreKeyWarned = true;
+              log('core v' + (coreVersion || '?') + ' terlalu lama — update core ke v3.8.0+ (swap nonaktif, situs tetap jalan)');
+            }
           }
         }
       } catch (e) { log('wrap error', e && e.message); }
@@ -291,16 +279,14 @@
   if (document.head || document.readyState !== 'loading') injectHideStyle();
   else document.addEventListener('DOMContentLoaded', injectHideStyle, { once: true });
 
-  // ---------- img re-host (build SSR: <img> bertanda tangan + halaman pertama inline) ----------
-  // Build SSR terkini merender <img src="/_reader/{w}/tile/0/…"> (S3-signed)
-  // dengan crossorigin="anonymous". Host raw punya CORS-allowlist yang hanya
-  // mencakup origin lama (009): di domain baru (010+) <img> raw mode-CORS
-  // DIBLOK -> error -> fallback watermarked. Fix: buang atribut crossorigin
-  // (mode no-cors: menampilkan gambar tak butuh CORS).
-  // Halaman pertama di-inline sebagai data: webp (komposit watermarked);
-  // JPEG bersihnya diambil dari URL signed di <link rel=preload> SSR.
-  const imgSwaps = new WeakMap();
-  const preloadRaw = new Map(); // basename (001.jpg) -> raw URL
+  // ---------- <img> SSR: halaman pertama inline + <img> /_reader bertanda tangan ----------
+  // v3.8: byte bersih TIDAK bisa lagi diambil dengan menukar host pada URL reader
+  // (host raw + signature reader = WebP watermarked yang sama). Sekarang: minta
+  // core signing visitsign per key, lalu tampilkan byte asli (JPEG) sebagai blob:.
+  // Halaman pertama di-inline sebagai data: webp watermarked; key-nya dipetakan
+  // dari <link rel=preload> SSR (URL /_reader/…/001.jpg yang sama).
+  const imgSwaps = new WeakMap();   // img -> {n, blob, blobKey, pending}
+  const preloadKeys = new Map();    // basename (001.jpg) -> key visitsign
   function buildPreloadMap() {
     try {
       const links = document.querySelectorAll('link[rel="preload"][href*="/_reader/"]');
@@ -314,80 +300,74 @@
           if (!cls || cls.type === 'info' || cls.type === 'tile') return;
           const m = u.split('?')[0].match(/\/([^\/]+)$/);
           if (m) {
-            try { preloadRaw.set(decodeURIComponent(m[1]).toLowerCase(), rawUrlFor(cls)); }
-            catch (e) { preloadRaw.set(m[1].toLowerCase(), rawUrlFor(cls)); }
+            try { preloadKeys.set(decodeURIComponent(m[1]).toLowerCase(), keyFor(cls)); }
+            catch (e) { preloadKeys.set(m[1].toLowerCase(), keyFor(cls)); }
           }
         });
       });
     } catch (e) {}
   }
-  function inlineRawFor(key) {
-    if (!key) return null;
+  function inlineKeyFor(keyAttr) {
+    if (!keyAttr) return null;
     let name = '';
-    try { name = decodeURIComponent(key.split('/').pop()).toLowerCase(); }
-    catch (e) { name = key.split('/').pop().toLowerCase(); }
-    return preloadRaw.get(name) || null;
+    try { name = decodeURIComponent(keyAttr.split('/').pop()).toLowerCase(); }
+    catch (e) { name = keyAttr.split('/').pop().toLowerCase(); }
+    return preloadKeys.get(name) || null;
   }
-  function rehostSrc(src) {
+  function keyForImgSrc(src) {
     if (!src || src.indexOf('/_reader/') === -1) return null;
     const cls = classifyFetch(src, location.origin);
     if (!cls || cls.type === 'info' || cls.type === 'tile') return null;
-    return rawUrlFor(cls);
+    return keyFor(cls);
   }
   function applyImgClean(img) {
-    let src = img.getAttribute('src') || '';
-    const st = imgSwaps.get(img) || { n: 0, orig: '' };
-    if (src.indexOf('data:') === 0) {
-      // halaman pertama (inline watermarked): ganti dengan JPEG bersih
-      const raw = inlineRawFor(img.getAttribute('data-reader-key'));
-      if (raw) {
-        if (st.n >= IMG_MAX_SWAP) return;
-        st.n++;
-        st.orig = src;
-        imgSwaps.set(img, st);
-        const onErr = () => {
-          const s2 = imgSwaps.get(img);
-          if (s2 === st && st.orig) {
-            img.setAttribute('crossorigin', 'anonymous');
-            img.src = st.orig;
-          }
-        };
-        img.addEventListener('error', onErr);
-        img.removeAttribute('crossorigin');
-        img.src = raw;
-        log('swap inline ->', raw.slice(0, 80));
-      }
-      return;
+    const cur = img.getAttribute('src') || '';
+    if (cur.indexOf('blob:') === 0) return; // sudah diganti byte bersih (atau blob situs)
+    let key = null;
+    if (cur.indexOf('data:') === 0) {
+      // halaman pertama (inline watermarked): key dari preload SSR
+      key = inlineKeyFor(img.getAttribute('data-reader-key'));
+    } else {
+      key = keyForImgSrc(cur);
     }
-    const cleaned = rehostSrc(src);
-    if (cleaned && cleaned !== src) {
-      if (st.n >= IMG_MAX_SWAP) return;
-      st.n++;
-      st.orig = img.currentSrc || src;
-      imgSwaps.set(img, st);
-      const onError = () => {
+    if (!key) return;
+    let st = imgSwaps.get(img);
+    if (st && st.blob) {
+      if (st.blobKey === key) return; // untuk gambar ini sudah bersih
+      // Node <img> dipakai ulang reader untuk halaman lain -> reset state
+      try { URL.revokeObjectURL(st.blob); } catch (e) {}
+      st = null;
+    }
+    if (!st) st = { n: 0, blob: '', blobKey: '', pending: false };
+    if (st.pending) return;
+    imgSwaps.set(img, st);
+    if (st.n >= IMG_MAX_SWAP) return;
+    if (!coreReady()) return; // core v3.8+ belum siap; observer/pong akan mencoba lagi
+    st.n++;
+    st.pending = true;
+    st.blobKey = key;
+    imgSwaps.set(img, st);
+    coreFetchKey(key, CORE_TIMEOUT).then(
+      (buf) => {
         const s2 = imgSwaps.get(img);
-        if (s2 === st && st.orig) {
-          log('img raw gagal, kembali watermarked', st.orig.slice(0, 60));
-          img.setAttribute('crossorigin', 'anonymous'); // versi asli mode-CORS
-          img.src = st.orig;
-        }
-      };
-      img.addEventListener('error', onError, { once: false });
-      img.removeAttribute('crossorigin'); // host raw: mode no-cors
-      img.src = cleaned;
-    }
-    // srcset (varian 720w/1080w)
-    let ss = img.getAttribute('srcset') || '';
-    if (ss.indexOf('/_reader/') !== -1) {
-      const parts = ss.split(',').map((x) => {
-        const bits = x.trim().split(/\s+/);
-        const u = rehostSrc(bits[0]);
-        if (u) bits[0] = u;
-        return bits.join(' ');
-      });
-      img.setAttribute('srcset', parts.join(', '));
-    }
+        if (s2 !== st) return;
+        st.pending = false;
+        const url = URL.createObjectURL(new Blob([buf], { type: mimeFor(buf) }));
+        if (st.blob) { try { URL.revokeObjectURL(st.blob); } catch (e) {} }
+        st.blob = url;
+        img.removeAttribute('srcset');      // variant /_reader tak lagi relevan; src blob = asli utuh
+        img.removeAttribute('crossorigin'); // blob: same-origin, tak perlu CORS
+        img.src = url;
+        log('swap img (visitsign)', key.slice(0, 80));
+      },
+      () => {
+        const s2 = imgSwaps.get(img);
+        if (s2 !== st) return;
+        st.pending = false;
+        st.blobKey = '';
+        log('img swap gagal, pakai asli (watermarked)', key.slice(0, 60));
+      }
+    );
   }
   function watchImgs() {
     buildPreloadMap();
@@ -399,14 +379,13 @@
     imgRaf = requestAnimationFrame(() => { imgRaf = 0; watchImgs(); });
   });
   const startImgWatch = () => {
-    scanHostsFromPage(true); // HTML kini lengkap — pindai ulang config
     watchImgs();
     imgObs.observe(document.documentElement, {
-      childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset']
+      childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset', 'data-reader-key']
     });
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', startImgWatch, { once: true });
   else startImgWatch();
 
-  log('shim v' + VERSION + ' aktif (perlu skrip core agar byte bersih terkirim)');
+  log('shim v' + VERSION + ' aktif (perlu core v3.8.0+ agar byte bersih terkirim)');
 })();

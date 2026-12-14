@@ -8,8 +8,8 @@ chapter image downloader.
 
 | File | Role |
 |---|---|
-| `jjaptoon-anti-watermark.user.js` | **Shim** (page context) — intercepts the reader's watermarked image fetches and swaps them for clean bytes |
-| `jjaptoon-anti-watermark-core.user.js` | **Core** (isolated context) — fetches the clean bytes from the image CDN via extension XHR (no CORS limit) and hands them back to the shim |
+| `jjaptoon-anti-watermark.user.js` | **Shim** (page context) — intercepts the reader's watermarked image fetches / SSR `<img>` tags and swaps them for clean bytes delivered by the core |
+| `jjaptoon-anti-watermark-core.user.js` | **Core** (isolated context) — signs object keys via the site's `/api/file/visitsign` endpoint (AES/RSA, same crypto as the downloader), fetches the clean originals via extension XHR (no CORS limit), and hands the bytes back to the shim |
 | `jjaptoon-download-images.user.js` | **Downloader** (isolated context) — standalone: downloads all pages of the current chapter as a ZIP archive or individual files, no anti-watermark scripts needed |
 
 The anti-watermark pair (shim + core) are required together; each auto-updates
@@ -34,13 +34,20 @@ Enable in Tampermonkey or Violentmonkey. No anti-watermark scripts required.
 ## How it works
 
 The reader displays server-side watermarked images (the logo is composited by
-the image pipeline). The clean originals live on a separate CDN host, but that
-host only allows browser CORS requests from older site origins — so a plain
-page script cannot `fetch()` them on the current domain. The core script runs
-in the extension context, where CORS does not apply; the shim (page context)
-intercepts the reader's own image fetches and substitutes the clean bytes.
-If the core is missing or failing, the reader simply shows the watermarked
-images — the site keeps working normally.
+the `/_reader` image pipeline). Up to v3.7 the clean bytes were fetched from
+the raw CDN host reusing the reader's own signature — but since then that host
+returns the *same* watermarked WebP as `/_reader` when given a reader-minted
+signature. v3.8 therefore obtains clean bytes the way the downloader does:
+the core signs each object key through the site's `/api/file/visitsign`
+endpoint (AES/RSA-encrypted, mirrors the site's own request flow), fetches the
+signed original JPEGs in the extension context (no CORS limit), and the shim
+(page context) substitutes them for the reader's watermarked fetches and SSR
+`<img>` tags. If the core is missing, outdated (< v3.8.0), or failing, the
+reader simply shows the watermarked images — the site keeps working normally.
+
+Note: a few titles carry a *third-party* watermark baked into the source
+files themselves (present in the stored originals). No URL trick can remove
+that; v3.8 only guarantees the Jjaptoon logo is gone.
 
 **Downloader:** the panel (bottom-right corner, reader pages only) fetches
 signed CDN URLs via the site's own `/api/file/visitsign` endpoint (AES/RSA
@@ -52,8 +59,9 @@ compressed). "Per-gambar" mode saves each file individually via `a[download]`.
 
 - Open the DevTools console on a reader page and look for `[jjaptoon-nowm]` lines:
   - `shim v… aktif` … `core v… terdeteksi — swap aktif` → clean path is up.
-  - `swap full https://image-…` → a clean image was delivered.
+  - `swap visitsign full cartoon/upload/…` → a clean image was delivered.
   - `swap gagal, pakai respons asli` → core fetch failed (the reader falls back to watermarked); share the console log.
+  - `core v3.7.x terlalu lama — update core ke v3.8.0+` → the installed core script is outdated; reinstall `jjaptoon-anti-watermark-core.user.js` (swap stays off until then).
   - `IDB cache dihapus: …` → the site's persisted image cache was cleared (normal, one-time; stale watermarked blobs no longer shortcut the clean path).
 - Downloader: look for `[jjaptoon-dl]` lines. `selesai: 168 gambar` = success.
   `ERROR: …` → share the console log.
