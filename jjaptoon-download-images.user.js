@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JJaptoon Image Downloader
 // @namespace    agora.local
-// @version      1.0.0
-// @description  Download all pages of the current Jjaptoon reader chapter as clean (no-watermark) images, as a ZIP archive or individual files. Standalone: works without the anti-watermark scripts. Tampermonkey & Violentmonkey.
+// @version      1.1.0
+// @description  Download all pages of the current Jjaptoon reader chapter as clean (no-Jjaptoon-logo) images, as a ZIP archive or individual files. Standalone: works without the anti-watermark scripts. v1.1: opt-in "perbaiki watermark hulu" checkbox — some titles carry a third-party text block baked into the source files themselves (bottom-right corner); this applies a best-effort blur patch to that corner (synced with the anti-watermark script's toggle). Tampermonkey & Violentmonkey.
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-download-images.user.js
@@ -251,6 +251,120 @@
     }
   }
 
+  // ---------- patch hulu: blok teks pihak ketiga yang TERBAKAR di file sumber ----------
+  // Opt-in (checkbox panel; flag disimpan di localStorage per judul, sinkron
+  // dengan tombol "patch hulu" skrip anti-watermark saat membaca). Mengisi
+  // sudut kanan-bawah dengan salinan blur dari strip bersih di atasnya.
+  // Best effort & destruktif: halus di adegan gelap, bisa terlihat sebagai
+  // blur di adegan ramai.
+  const PATCH_RIGHT_FRAC = 0.45;  // lebar patch  = 45% lebar, menempel tepi kanan
+  const PATCH_BOTTOM_FRAC = 0.10; // tinggi patch = 10% tinggi, menempel tepi bawah
+  const PATCH_FEATHER = 48;       // px feather di tepi internal (atas & kiri)
+  const PATCH_JPEG_QUALITY = 0.92;
+
+  function patchOn() {
+    try { return localStorage.getItem('jjnowm-upwpatch-' + TOON_ID) === '1'; } catch (e) { return false; }
+  }
+  function setPatchOn(on) {
+    try { on ? localStorage.setItem('jjnowm-upwpatch-' + TOON_ID, '1') : localStorage.removeItem('jjnowm-upwpatch-' + TOON_ID); } catch (e) {}
+  }
+
+  function decodeImageBytes(bytes, mime) {
+    const blob = new Blob([bytes], { type: mime || 'image/jpeg' });
+    if (typeof createImageBitmap === 'function') {
+      return createImageBitmap(blob).catch(() => {
+        const url = URL.createObjectURL(blob);
+        return new Promise((res, rej) => {
+          const img = new Image();
+          img.onload = () => res(img);
+          img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('decode gagal')); };
+          img.src = url;
+          setTimeout(() => URL.revokeObjectURL(url), 30000);
+        });
+      });
+    }
+    const url = URL.createObjectURL(blob);
+    return new Promise((res, rej) => {
+      const img = new Image();
+      img.onload = () => res(img);
+      img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('decode gagal')); };
+      img.src = url;
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    });
+  }
+
+  function patchCorner(src) {
+    const W = src.width, H = src.height;
+    const out = document.createElement('canvas');
+    out.width = W; out.height = H;
+    out.getContext('2d').drawImage(src, 0, 0);
+
+    const pw = Math.round(W * PATCH_RIGHT_FRAC);
+    const ph = Math.round(H * PATCH_BOTTOM_FRAC);
+    if (pw < 40 || ph < 12) { if (src.close) src.close(); return out; }
+    const px = W - pw, py = H - ph;
+
+    // tile = strip di atas patch, dibalik vertikal (tekstur nyambung di seam)
+    const tile = document.createElement('canvas');
+    tile.width = pw; tile.height = ph;
+    const tc = tile.getContext('2d');
+    tc.save();
+    tc.translate(0, ph);
+    tc.scale(1, -1);
+    tc.drawImage(src, px, py - ph, pw, ph, 0, 0, pw, ph);
+    tc.restore();
+    // blur piramidal 2x (downscale 1/8 -> upscale, diulang)
+    for (let i = 0; i < 2; i++) {
+      const small = document.createElement('canvas');
+      small.width = Math.max(4, pw >> 3);
+      small.height = Math.max(4, ph >> 3);
+      small.getContext('2d').drawImage(tile, 0, 0, small.width, small.height);
+      tc.imageSmoothingEnabled = true;
+      tc.imageSmoothingQuality = 'high';
+      tc.drawImage(small, 0, 0, small.width, small.height, 0, 0, pw, ph);
+    }
+    // feather hanya di tepi internal (atas & kiri); patch menempel border bawah/kanan
+    const f = Math.min(PATCH_FEATHER, pw >> 1, ph >> 1);
+    if (f > 1) {
+      const mask = document.createElement('canvas');
+      mask.width = pw; mask.height = ph;
+      const mc = mask.getContext('2d');
+      mc.fillStyle = '#fff';
+      mc.fillRect(f, f, pw - f, ph - f);
+      let g = mc.createLinearGradient(0, 0, 0, f);
+      g.addColorStop(0, 'rgba(255,255,255,0)');
+      g.addColorStop(1, 'rgba(255,255,255,1)');
+      mc.fillStyle = g;
+      mc.fillRect(0, 0, pw, f);
+      g = mc.createLinearGradient(0, 0, f, 0);
+      g.addColorStop(0, 'rgba(255,255,255,0)');
+      g.addColorStop(1, 'rgba(255,255,255,1)');
+      mc.fillStyle = g;
+      mc.fillRect(0, 0, f, ph);
+      tc.globalCompositeOperation = 'destination-in';
+      tc.drawImage(mask, 0, 0);
+      tc.globalCompositeOperation = 'source-over';
+    }
+    out.getContext('2d').drawImage(tile, px, py);
+    if (src.close) src.close();
+    return out;
+  }
+
+  // u8: byte halaman dari CDN; kembalikan byte ter-patch (atau null bila gagal)
+  async function patchBytes(u8, url) {
+    const mime = /\.png$/i.test(String(url || '').split('?')[0]) ? 'image/png' : 'image/jpeg';
+    try {
+      const src = await decodeImageBytes(u8, mime);
+      const canvas = patchCorner(src);
+      const blob = await new Promise((res) => canvas.toBlob(res, mime, PATCH_JPEG_QUALITY));
+      if (!blob) return null;
+      return new Uint8Array(await blob.arrayBuffer());
+    } catch (e) {
+      log('patch gagal untuk 1 halaman, simpan tanpa patch', e && e.message);
+      return null;
+    }
+  }
+
   // ---------- ZIP (method store — gambar sudah terkompresi) ----------
   const CRC_TABLE = (() => {
     const t = new Uint32Array(256);
@@ -360,7 +474,9 @@
       '<button id="jjd-zip" style="cursor:pointer">ZIP semua</button>' +
       '<button id="jjd-files" style="cursor:pointer">Per-gambar</button>' +
       '<button id="jjd-close" style="cursor:pointer">Tutup</button>' +
-      '</div>';
+      '</div>' +
+      '<label style="display:block;margin-top:6px;opacity:.85;cursor:pointer">' +
+      '<input type="checkbox" id="jjd-patch"> Perbaiki watermark hulu (best effort, sudut kanan-bawah)</label>';
     host.appendChild(inner);
     (document.body || document.documentElement).appendChild(host);
 
@@ -373,6 +489,13 @@
     $('jjd-close').addEventListener('click', () => host.remove());
     $('jjd-zip').addEventListener('click', () => run(false));
     $('jjd-files').addEventListener('click', () => run(true));
+
+    const patchBox = $('jjd-patch');
+    patchBox.checked = patchOn();
+    patchBox.addEventListener('change', () => {
+      setPatchOn(patchBox.checked);
+      log('patch hulu ' + (patchBox.checked ? 'ON' : 'OFF') + ' (flag sama dengan tombol skrip anti-watermark)');
+    });
 
     async function run(perFile) {
       if (busy) return;
@@ -391,6 +514,18 @@
           bar.style.width = Math.round((d / n) * 100) + '%';
           setStatus('mengunduh ' + d + '/' + n + (d < n ? '…' : ' — selesai'));
         });
+        if (patchBox.checked) {
+          const total = bytes.filter(Boolean).length;
+          let pi = 0;
+          for (let i = 0; i < bytes.length; i++) {
+            if (!bytes[i]) continue;
+            pi++;
+            const p = await patchBytes(bytes[i], urls[i]);
+            if (p) bytes[i] = p;
+            if (pi % 5 === 0 || pi === total) setStatus('memperbaiki hulu ' + pi + '/' + total + '…');
+          }
+          setStatus('perbaikan hulu selesai');
+        }
         const bad = bytes.filter((b) => !b).length;
         const extGuess = (b, i) => {
           const u = urls[i];

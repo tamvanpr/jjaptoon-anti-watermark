@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JJaptoon Anti-Watermark
 // @namespace    agora.local
-// @version      3.8.0
-// @description  Remove the Jjaptoon reader watermark. v3.8: the raw CDN host served with the reader signature now returns the same watermarked WebP as /_reader (verified live 2026-12-14), so clean bytes are obtained from /api/file/visitsign-signed URLs (original JPEGs, no Jjaptoon logo) delivered by the companion core script (isolated context: visitsign signing + GM_xmlhttpRequest). This shim (page context) intercepts watermarked /_reader fetches and SSR <img> tags and substitutes the clean bytes. Note: some titles carry a third-party watermark baked into the source files themselves — no URL path can remove that. Install BOTH this script and jjaptoon-anti-watermark-core.user.js (core v3.8.0+ required).
+// @version      3.9.0
+// @description  Remove the Jjaptoon reader watermark. v3.8: clean bytes come from /api/file/visitsign-signed originals (the raw host + reader signature now serves the same watermarked WebP as /_reader). v3.9: opt-in best-effort pixel patch for titles whose SOURCE files carry a third-party text block baked in (e.g. bottom-right "아지툰소설 novelagit.xyz") — no URL path can remove that, so the toggle (bottom-left, reader pages) mirrors + blurs the strip above the corner over it. Per title, localStorage. Install BOTH this script and jjaptoon-anti-watermark-core.user.js (core v3.8.0+ required).
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark.user.js
@@ -24,7 +24,7 @@
   if (window.__jjNowmShim) return; // cegah dobel inject skrip yang sama
   window.__jjNowmShim = true;
 
-  const VERSION = '3.8.0';
+  const VERSION = '3.9.0';
   const TAG = '[jjaptoon-nowm]';
   const CORE_TIMEOUT = 25000;   // ms, tunggu balasan core (sign + fetch)
   const MAX_FAIL = 6;           // core gagal beruntun -> jeda sementara
@@ -68,6 +68,133 @@
     let p = cls.rawPath;
     try { p = decodeURIComponent(p); } catch (e) { /* pakai bentuk encoded apa adanya */ }
     return p.replace(/^\/prod-obj\//, '');
+  }
+
+  // ---------- patch hulu: watermark pihak ketiga yang TERBAKAR di file sumber ----------
+  // Beberapa judul di-scrape dari situs hulu yang membakar blok teksnya sendiri
+  // (mis. "아지툰소설 novelagit.xyz" di kanan-bawah) ke dalam JPEG aslinya — tak ada
+  // jalur URL manapun yang bisa menghapusnya (visitsign hanya menandatangani file
+  // yang ada di manifest bab). Patch ini (OPT-IN per judul) mengisi sudut
+  // kanan-bawah dengan salinan blur dari strip bersih tepat di atasnya, sehingga
+  // teks tertutup. Best effort: halus pada adegan gelap, bisa terlihat sebagai
+  // blur pada adegan ramai.
+  const PATCH_RIGHT_FRAC = 0.45;  // lebar patch  = 45% lebar, menempel tepi kanan
+  const PATCH_BOTTOM_FRAC = 0.10; // tinggi patch = 10% tinggi, menempel tepi bawah
+  const PATCH_FEATHER = 48;       // px feather di tepi internal (atas & kiri)
+  const PATCH_JPEG_QUALITY = 0.92;
+
+  function patchFlagKey() {
+    const m = location.pathname.match(/^\/reader\/(\d+)/);
+    return m ? 'jjnowm-upwpatch-' + m[1] : null;
+  }
+  function patchOn() {
+    const k = patchFlagKey();
+    if (!k) return false;
+    try { return localStorage.getItem(k) === '1'; } catch (e) { return false; }
+  }
+  function setPatchOn(on) {
+    const k = patchFlagKey();
+    if (!k) return;
+    try { on ? localStorage.setItem(k, '1') : localStorage.removeItem(k); } catch (e) {}
+  }
+
+  function decodeImageBytes(bytes, mime) {
+    const blob = new Blob([bytes], { type: mime || 'image/jpeg' });
+    if (typeof createImageBitmap === 'function') {
+      return createImageBitmap(blob).catch(() => {
+        const url = URL.createObjectURL(blob);
+        return new Promise((res, rej) => {
+          const img = new Image();
+          img.onload = () => res(img);
+          img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('decode gagal')); };
+          img.src = url;
+          setTimeout(() => URL.revokeObjectURL(url), 30000);
+        });
+      });
+    }
+    const url = URL.createObjectURL(blob);
+    return new Promise((res, rej) => {
+      const img = new Image();
+      img.onload = () => res(img);
+      img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('decode gagal')); };
+      img.src = url;
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    });
+  }
+
+  function patchCorner(src) {
+    const W = src.width, H = src.height;
+    const out = document.createElement('canvas');
+    out.width = W; out.height = H;
+    out.getContext('2d').drawImage(src, 0, 0);
+
+    const pw = Math.round(W * PATCH_RIGHT_FRAC);
+    const ph = Math.round(H * PATCH_BOTTOM_FRAC);
+    if (pw < 40 || ph < 12) { if (src.close) src.close(); return out; }
+    const px = W - pw, py = H - ph;
+
+    // tile = strip di atas patch, dibalik vertikal (tekstur nyambung di seam)
+    const tile = document.createElement('canvas');
+    tile.width = pw; tile.height = ph;
+    const tc = tile.getContext('2d');
+    tc.save();
+    tc.translate(0, ph);
+    tc.scale(1, -1);
+    tc.drawImage(src, px, py - ph, pw, ph, 0, 0, pw, ph);
+    tc.restore();
+    // blur piramidal 2x (downscale 1/8 -> upscale, diulang)
+    for (let i = 0; i < 2; i++) {
+      const small = document.createElement('canvas');
+      small.width = Math.max(4, pw >> 3);
+      small.height = Math.max(4, ph >> 3);
+      small.getContext('2d').drawImage(tile, 0, 0, small.width, small.height);
+      tc.imageSmoothingEnabled = true;
+      tc.imageSmoothingQuality = 'high';
+      tc.drawImage(small, 0, 0, small.width, small.height, 0, 0, pw, ph);
+    }
+    // feather hanya di tepi internal (atas & kiri); patch menempel border bawah/kanan
+    const f = Math.min(PATCH_FEATHER, pw >> 1, ph >> 1);
+    if (f > 1) {
+      const mask = document.createElement('canvas');
+      mask.width = pw; mask.height = ph;
+      const mc = mask.getContext('2d');
+      mc.fillStyle = '#fff';
+      mc.fillRect(f, f, pw - f, ph - f);
+      let g = mc.createLinearGradient(0, 0, 0, f);
+      g.addColorStop(0, 'rgba(255,255,255,0)');
+      g.addColorStop(1, 'rgba(255,255,255,1)');
+      mc.fillStyle = g;
+      mc.fillRect(0, 0, pw, f);
+      g = mc.createLinearGradient(0, 0, f, 0);
+      g.addColorStop(0, 'rgba(255,255,255,0)');
+      g.addColorStop(1, 'rgba(255,255,255,1)');
+      mc.fillStyle = g;
+      mc.fillRect(0, 0, f, ph);
+      tc.globalCompositeOperation = 'destination-in';
+      tc.drawImage(mask, 0, 0);
+      tc.globalCompositeOperation = 'source-over';
+    }
+    out.getContext('2d').drawImage(tile, px, py);
+    if (src.close) src.close();
+    return out;
+  }
+
+  // byte bersih (dari core) -> byte siap tampil; bila flag hulu ON, patch dulu.
+  // Kegagalan patch TIDAK memblokir: byte bersih (tanpa logo Jjaptoon) tetap dipakai.
+  async function maybePatch(buf) {
+    if (!patchOn()) return buf;
+    try {
+      const src = await decodeImageBytes(buf, mimeFor(buf));
+      const canvas = patchCorner(src);
+      const isPng = mimeFor(buf).indexOf('image/png') === 0;
+      const blob = await new Promise((res) => canvas.toBlob(res, isPng ? 'image/png' : 'image/jpeg', PATCH_JPEG_QUALITY));
+      if (!blob) throw new Error('toBlob gagal');
+      log('patch hulu diterapkan');
+      return blob.arrayBuffer();
+    } catch (e) {
+      log('patch hulu gagal, pakai byte bersih tanpa patch', e && e.message);
+      return Promise.resolve(buf);
+    }
   }
 
   // ---------- klasifikasi URL fetch ----------
@@ -207,7 +334,7 @@
               }
               log('swap visitsign', cls.type, key.slice(0, 80));
               const p = coreFetchKey(key, CORE_TIMEOUT).then(
-                (buf) => { perKeyFail.set(key, 0); return buildResponse(buf); },
+                async (buf) => { perKeyFail.set(key, 0); return buildResponse(await maybePatch(buf)); },
                 () => {
                   const n = (perKeyFail.get(key) || 0) + 1;
                   perKeyFail.set(key, n);
@@ -285,7 +412,8 @@
   // core signing visitsign per key, lalu tampilkan byte asli (JPEG) sebagai blob:.
   // Halaman pertama di-inline sebagai data: webp watermarked; key-nya dipetakan
   // dari <link rel=preload> SSR (URL /_reader/…/001.jpg yang sama).
-  const imgSwaps = new WeakMap();   // img -> {n, blob, blobKey, pending}
+  const imgSwaps = new WeakMap();   // img -> {n, blob, blobKey, pending, raw}
+  let lastSwapped = null;           // {img, st} — gambar terakhir yang di-swap (untuk toggle patch)
   const preloadKeys = new Map();    // basename (001.jpg) -> key visitsign
   function buildPreloadMap() {
     try {
@@ -348,17 +476,20 @@
     st.blobKey = key;
     imgSwaps.set(img, st);
     coreFetchKey(key, CORE_TIMEOUT).then(
-      (buf) => {
+      async (buf) => {
         const s2 = imgSwaps.get(img);
         if (s2 !== st) return;
         st.pending = false;
-        const url = URL.createObjectURL(new Blob([buf], { type: mimeFor(buf) }));
+        st.raw = buf;                        // byte bersih pra-patch (untuk toggle ulang)
+        lastSwapped = { img, st };
+        const out = await maybePatch(buf);
+        const url = URL.createObjectURL(new Blob([out], { type: mimeFor(out) }));
         if (st.blob) { try { URL.revokeObjectURL(st.blob); } catch (e) {} }
         st.blob = url;
         img.removeAttribute('srcset');      // variant /_reader tak lagi relevan; src blob = asli utuh
         img.removeAttribute('crossorigin'); // blob: same-origin, tak perlu CORS
         img.src = url;
-        log('swap img (visitsign)', key.slice(0, 80));
+        log('swap img (visitsign)' + (patchOn() ? ' + patch hulu' : ''), key.slice(0, 80));
       },
       () => {
         const s2 = imgSwaps.get(img);
@@ -384,8 +515,50 @@
       childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset', 'data-reader-key']
     });
   };
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', startImgWatch, { once: true });
-  else startImgWatch();
+  // ---------- toggle patch hulu (halaman reader saja) ----------
+  // Opt-in per judul (localStorage, sama dengan checkbox skrip downloader).
+  // Saat ON: cache gambar situs dibersihkan agar pipeline reader re-fetch
+  // (swap + patch berjalan lagi), dan <img> terakhir langsung di-patch ulang.
+  function startPatchToggle() {
+    if (!/^\/reader\/\d+/.test(location.pathname)) return;
+    const btn = document.createElement('button');
+    const paint = () => {
+      btn.textContent = patchOn() ? '🧽 patch hulu: ON' : '🧽 patch hulu: OFF';
+      btn.style.opacity = patchOn() ? '1' : '.65';
+    };
+    paint();
+    btn.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483647;' +
+      'background:#1118;color:#fff;font:11px/1.4 system-ui,sans-serif;padding:6px 9px;' +
+      'border-radius:8px;border:1px solid #333;cursor:pointer;' +
+      'box-shadow:0 2px 10px rgba(0,0,0,.4);user-select:none;';
+    btn.title = 'Best effort: tutup blok teks hulu (mis. situs novel) yang terbakar di sudut kanan-bawah file sumber. Pilihan disimpan per judul.';
+    btn.addEventListener('click', () => {
+      const now = !patchOn();
+      setPatchOn(now);
+      paint();
+      log(now ? 'patch hulu ON — cache gambar situs dibersihkan, reader akan re-fetch' : 'patch hulu OFF');
+      if (now) { try { idbDelete('cartoon-img-cache'); } catch (e) {} }
+      if (lastSwapped && lastSwapped.st.raw) {
+        const img = lastSwapped.img, st = lastSwapped.st;
+        const doIt = now ? maybePatch(st.raw) : Promise.resolve(st.raw);
+        doIt.then((buf) => {
+          if (imgSwaps.get(img) !== st || !buf) return;
+          const old = st.blob;
+          st.blob = URL.createObjectURL(new Blob([buf], { type: mimeFor(buf) }));
+          img.removeAttribute('srcset');
+          img.removeAttribute('crossorigin');
+          img.src = st.blob;
+          if (old) { try { URL.revokeObjectURL(old); } catch (e) {} }
+          log(now ? 'patch hulu diterapkan ke gambar terakhir' : 'gambar terakhir dikembalikan ke byte bersih (tanpa patch)');
+        }).catch(() => {});
+      }
+    });
+    (document.body || document.documentElement).appendChild(btn);
+  }
 
-  log('shim v' + VERSION + ' aktif (perlu core v3.8.0+ agar byte bersih terkirim)');
+  const start = () => { startImgWatch(); startPatchToggle(); };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+  else start();
+
+  log('shim v' + VERSION + ' aktif (perlu core v3.8.0+ agar byte bersih terkirim; patch hulu opt-in: tombol kiri-bawah di reader)');
 })();

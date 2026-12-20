@@ -10,7 +10,7 @@ chapter image downloader.
 |---|---|
 | `jjaptoon-anti-watermark.user.js` | **Shim** (page context) — intercepts the reader's watermarked image fetches / SSR `<img>` tags and swaps them for clean bytes delivered by the core |
 | `jjaptoon-anti-watermark-core.user.js` | **Core** (isolated context) — signs object keys via the site's `/api/file/visitsign` endpoint (AES/RSA, same crypto as the downloader), fetches the clean originals via extension XHR (no CORS limit), and hands the bytes back to the shim |
-| `jjaptoon-download-images.user.js` | **Downloader** (isolated context) — standalone: downloads all pages of the current chapter as a ZIP archive or individual files, no anti-watermark scripts needed |
+| `jjaptoon-download-images.user.js` | **Downloader** (isolated context) — standalone: downloads all pages of the current chapter as a ZIP archive or individual files, no anti-watermark scripts needed. Has an opt-in "perbaiki watermark hulu" best-effort corner patch (see below) |
 
 The anti-watermark pair (shim + core) are required together; each auto-updates
 independently. The downloader is fully standalone and can be used on its own.
@@ -46,8 +46,17 @@ signed original JPEGs in the extension context (no CORS limit), and the shim
 reader simply shows the watermarked images — the site keeps working normally.
 
 Note: a few titles carry a *third-party* watermark baked into the source
-files themselves (present in the stored originals). No URL trick can remove
-that; v3.8 only guarantees the Jjaptoon logo is gone.
+files themselves (the Jjaptoon logo is gone, but e.g. a bottom-right
+`아지툰소설 novelagit.xyz` text block remains, because it was in the stored
+originals). No URL path can remove that — `visitsign` only signs the exact
+files in each chapter's manifest. Since v3.9 (shim) / v1.1 (downloader) there
+is an **opt-in, best-effort pixel patch**: an on-screen toggle (reader pages,
+bottom-left button) / panel checkbox fills the bottom-right corner with a
+blurred, vertically-flipped copy of the strip above it, hiding the text block.
+The choice is stored per title in `localStorage`, shared by both scripts.
+It is destructive and not invisible — on dark scenes it reads as a soft
+blur; on busy/bright corners a smudge may be visible. Titles without a
+third-party watermark never need it.
 
 **Downloader:** the panel (bottom-right corner, reader pages only) fetches
 signed CDN URLs via the site's own `/api/file/visitsign` endpoint (AES/RSA
