@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JJaptoon Image Downloader
 // @namespace    agora.local
-// @version      1.2.1
+// @version      1.2.2
 // @description  Download all pages of the current Jjaptoon reader chapter as clean (no-Jjaptoon-logo) images, as a ZIP archive or individual files. Standalone: works without the anti-watermark scripts. v1.2.1: the opt-in "perbaiki watermark hulu" patch is now badge-aware — it targets the exact 짭툰.com badge footprint per raw width (690→172×169, 720→175×170, 760→190×190, bottom-right anchor) instead of a blind 45%×10% corner, smudging far less of the scene. v1.2: pure-JS (BigInt) RSA-PKCS1-v1.5 signing fallback for runtimes with partial WebCrypto. Tampermonkey & Violentmonkey.
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
@@ -422,48 +422,70 @@
     if (pw < 40 || ph < 12) { if (src.close) src.close(); return out; }
     const px = bb.px, py = bb.py;
 
-    // tile = strip di atas patch, dibalik vertikal (tekstur nyambung di seam)
+    // Ambil strip dari area lebih luas di sekitar badge (kiri=px, atas=py-ph-EXTRA, lebar=pw),
+    // dengan EXTRA = 20px tambahan untuk tekstur.
+    const EXTRA = 20;
+    const stripTop = Math.max(0, py - ph - EXTRA);
+    const stripH = ph + EXTRA;
+    const stripW = pw;
+
+    // tile = strip diambil, dibalik vertikal (tekstur nyambung di seam)
     const tile = document.createElement('canvas');
-    tile.width = pw; tile.height = ph;
+    tile.width = stripW; tile.height = stripH;
     const tc = tile.getContext('2d');
     tc.save();
-    tc.translate(0, ph);
+    tc.translate(0, stripH);
     tc.scale(1, -1);
-    tc.drawImage(src, px, py - ph, pw, ph, 0, 0, pw, ph);
+    tc.drawImage(src, px, stripTop, stripW, stripH, 0, 0, stripW, stripH);
     tc.restore();
-    // blur piramidal 2x (downscale 1/8 -> upscale, diulang)
-    for (let i = 0; i < 2; i++) {
-      const small = document.createElement('canvas');
-      small.width = Math.max(4, pw >> 3);
-      small.height = Math.max(4, ph >> 3);
-      small.getContext('2d').drawImage(tile, 0, 0, small.width, small.height);
-      tc.imageSmoothingEnabled = true;
-      tc.imageSmoothingQuality = 'high';
-      tc.drawImage(small, 0, 0, small.width, small.height, 0, 0, pw, ph);
-    }
-    // feather hanya di tepi internal (atas & kiri); patch menempel border bawah/kanan
-    const f = Math.min(PATCH_FEATHER, pw >> 1, ph >> 1);
-    if (f > 1) {
+    // blur 1 pass mild (downscale 1/4 -> upscale) — lebih ringan dari pyramid 2x
+    const small = document.createElement('canvas');
+    small.width = Math.max(2, stripW >> 2);
+    small.height = Math.max(2, stripH >> 2);
+    small.getContext('2d').imageSmoothingEnabled = true;
+    small.getContext('2d').imageSmoothingQuality = 'medium';
+    small.getContext('2d').drawImage(tile, 0, 0, small.width, small.height);
+    tc.imageSmoothingEnabled = true;
+    tc.imageSmoothingQuality = 'high';
+    tc.drawImage(small, 0, 0, stripW, stripH, 0, 0, stripW, stripH);
+    // crop ke area pw x ph
+    const tileCrop = document.createElement('canvas');
+    tileCrop.width = pw; tileCrop.height = ph;
+    const tcc = tileCrop.getContext('2d');
+    tcc.drawImage(tile, 0, 0, pw, ph, 0, 0, pw, ph);
+    // feather lebih rapit: 16px di semua 4 tepi
+    const F = 16;
+    if (F > 1) {
       const mask = document.createElement('canvas');
       mask.width = pw; mask.height = ph;
       const mc = mask.getContext('2d');
-      mc.fillStyle = '#fff';
-      mc.fillRect(f, f, pw - f, ph - f);
-      let g = mc.createLinearGradient(0, 0, 0, f);
-      g.addColorStop(0, 'rgba(255,255,255,0)');
-      g.addColorStop(1, 'rgba(255,255,255,1)');
+      mc.fillStyle = '#000';
+      mc.fillRect(F, F, pw - F * 2, ph - F * 2);
+      let g = mc.createLinearGradient(0, 0, 0, F);
+      g.addColorStop(0, 'rgba(0,0,0,0)');
+      g.addColorStop(1, 'rgba(0,0,0,1)');
       mc.fillStyle = g;
-      mc.fillRect(0, 0, pw, f);
-      g = mc.createLinearGradient(0, 0, f, 0);
-      g.addColorStop(0, 'rgba(255,255,255,0)');
-      g.addColorStop(1, 'rgba(255,255,255,1)');
+      mc.fillRect(0, 0, pw, F);
+      g = mc.createLinearGradient(0, ph - F, 0, ph);
+      g.addColorStop(0, 'rgba(0,0,0,1)');
+      g.addColorStop(1, 'rgba(0,0,0,0)');
       mc.fillStyle = g;
-      mc.fillRect(0, 0, f, ph);
-      tc.globalCompositeOperation = 'destination-in';
-      tc.drawImage(mask, 0, 0);
-      tc.globalCompositeOperation = 'source-over';
+      mc.fillRect(0, ph - F, pw, F);
+      g = mc.createLinearGradient(0, 0, F, 0);
+      g.addColorStop(0, 'rgba(0,0,0,0)');
+      g.addColorStop(1, 'rgba(0,0,0,1)');
+      mc.fillStyle = g;
+      mc.fillRect(0, 0, F, ph);
+      g = mc.createLinearGradient(pw - F, 0, pw, 0);
+      g.addColorStop(0, 'rgba(0,0,0,1)');
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      mc.fillStyle = g;
+      mc.fillRect(pw - F, 0, F, ph);
+      tcc.globalCompositeOperation = 'destination-in';
+      tcc.drawImage(mask, 0, 0);
+      tcc.globalCompositeOperation = 'source-over';
     }
-    out.getContext('2d').drawImage(tile, px, py);
+    out.getContext('2d').drawImage(tileCrop, px, py);
     if (src.close) src.close();
     return out;
   }
