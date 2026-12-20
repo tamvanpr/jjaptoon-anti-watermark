@@ -50,10 +50,13 @@ files themselves (the Jjaptoon logo is gone, but e.g. a bottom-right
 `아지툰소설 novelagit.xyz` text block remains, because it was in the stored
 originals). No URL path can remove that — `visitsign` only signs the exact
 files in each chapter's manifest (any other key is rejected with 403,
-verified live). Since v3.9.1 (shim) / v1.1 (downloader) there is an
+verified live). Since v3.9.2 (shim) / v1.2.1 (downloader) there is an
 **opt-in, best-effort pixel patch**: the "Perbaiki watermark hulu" checkbox
 in the downloader panel fills the bottom-right corner with a blurred,
 vertically-flipped copy of the strip above it, hiding the text block. The
+patch box is **badge-aware**: it targets the exact 짭툰.com badge footprint
+per raw width (690→172×169, 720→175×170, 760→190×190, bottom-right anchor),
+smudging far less of the scene than a blind corner patch. The
 flag is stored per title in `localStorage`; the anti-watermark shim polls it
 (every 3 s, plus a one-shot re-apply of the last swapped image) so the
 reader display follows the same choice. It is destructive and not

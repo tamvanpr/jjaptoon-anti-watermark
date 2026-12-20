@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JJaptoon Anti-Watermark
 // @namespace    agora.local
-// @version      3.9.1
-// @description  Remove the Jjaptoon reader watermark. v3.8: clean bytes come from /api/file/visitsign-signed originals (the raw host + reader signature now serves the same watermarked WebP as /_reader). v3.9: opt-in best-effort pixel patch for titles whose SOURCE files carry a third-party text block baked in (e.g. bottom-right "아지툰소설 novelagit.xyz"). v3.9.1: the patch toggle button is removed (it collided with the downloader panel) — the patch is now controlled solely by the downloader panel's checkbox; this shim polls that per-title flag and re-applies it. Install BOTH this script and jjaptoon-anti-watermark-core.user.js (core v3.8.1+ recommended).
+// @version      3.9.2
+// @description  Remove the Jjaptoon reader watermark. v3.8: clean bytes come from /api/file/visitsign-signed originals (the raw host + reader signature now serves the same watermarked WebP as /_reader). v3.9: opt-in best-effort pixel patch for titles whose SOURCE files carry a third-party text block baked in (e.g. bottom-right "아지툰소설 novelagit.xyz"). v3.9.1: the patch toggle button is removed (it collided with the downloader panel) — the patch is now controlled solely by the downloader panel's checkbox; this shim polls that per-title flag and re-applies it. v3.9.2: the patch box is now badge-aware — it targets the exact 짭툰.com badge footprint per raw width (690→172×169, 720→175×170, 760→190×190, bottom-right anchor) instead of a blind 45%×10% corner, so far less of the scene is smudged. Install BOTH this script and jjaptoon-anti-watermark-core.user.js (core v3.8.2+ recommended).
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark.user.js
@@ -24,7 +24,7 @@
   if (window.__jjNowmShim) return; // cegah dobel inject skrip yang sama
   window.__jjNowmShim = true;
 
-  const VERSION = '3.9.1';
+  const VERSION = '3.9.2';
   const TAG = '[jjaptoon-nowm]';
   const CORE_TIMEOUT = 25000;   // ms, tunggu balasan core (sign + fetch)
   const MAX_FAIL = 6;           // core gagal beruntun -> jeda sementara
@@ -78,9 +78,43 @@
   // kanan-bawah dengan salinan blur dari strip bersih tepat di atasnya, sehingga
   // teks tertutup. Best effort: halus pada adegan gelap, bisa terlihat sebagai
   // blur pada adegan ramai.
-  const PATCH_RIGHT_FRAC = 0.45;  // lebar patch  = 45% lebar, menempel tepi kanan
-  const PATCH_BOTTOM_FRAC = 0.10; // tinggi patch = 10% tinggi, menempel tepi bawah
-  const PATCH_FEATHER = 48;       // px feather di tepi internal (atas & kiri)
+  // Template badge 짭툰.com (watermark situs) — ukuran per lebar raw yang
+  // diberikan user; posisi selalu pojok kanan-bawah. Patch menutupi kotak
+  // badge + pad kecil agar teks hulu yang menempel ikut tertutup.
+  const BADGE_TPL = [
+    { w: 690, bw: 172, bh: 169 },
+    { w: 720, bw: 175, bh: 170 },
+    { w: 760, bw: 190, bh: 190 },
+  ];
+  const BADGE_PAD_TOP = 32;      // px di atas badge (menutup teks hulu)
+  const BADGE_PAD_LEFT = 40;     // px di kiri badge (menutup teks hulu)
+  const BADGE_PAD_RIGHT = 6;     // overhang ke kanan agar feather menutupi penuh
+  const BADGE_PAD_BOTTOM = 6;    // overhang ke bawah agar feather menutupi penuh
+  const BADGE_ANCHOR_R = 0.012;  // margin badge dari tepi kanan (proporsional W)
+  const BADGE_ANCHOR_B = 0.006; // margin badge dari tepi bawah (proporsional H)
+  const PATCH_FEATHER = 48;     // px feather di tepi internal (atas & kiri)
+
+  // Kotak patch dari template badge: entri terdekat per lebar raw, badge
+  // diskala ke lebar aktual, dipas ke pojok kanan-bawah, + pad atas/kiri.
+  function badgeBox(W, H) {
+    let t = BADGE_TPL[0];
+    for (const e of BADGE_TPL) if (Math.abs(e.w - W) < Math.abs(t.w - W)) t = e;
+    const s = W / t.w;
+    const bw = Math.max(48, Math.round(t.bw * s));
+    const bh = Math.max(16, Math.round(t.bh * s));
+    const boxW = bw + BADGE_PAD_LEFT + BADGE_PAD_RIGHT;
+    const boxH = bh + BADGE_PAD_TOP + BADGE_PAD_BOTTOM;
+    const ar = Math.round(W * BADGE_ANCHOR_R);
+    const ab = Math.round(H * BADGE_ANCHOR_B);
+    // kotak dipas ke pojok kanan-bawah (margin badge ar/ab), overhang pad
+    // kanan/bawah agar feather menutupi badge penuh
+    return {
+      px: Math.max(0, W - ar - bw - BADGE_PAD_LEFT),
+      py: Math.max(0, H - ab - bh - BADGE_PAD_TOP),
+      bw: boxW,
+      bh: boxH
+    };
+  }
   const PATCH_JPEG_QUALITY = 0.92;
 
   function patchFlagKey() {
@@ -125,10 +159,10 @@
     out.width = W; out.height = H;
     out.getContext('2d').drawImage(src, 0, 0);
 
-    const pw = Math.round(W * PATCH_RIGHT_FRAC);
-    const ph = Math.round(H * PATCH_BOTTOM_FRAC);
+    const bb = badgeBox(W, H);
+    const pw = bb.bw, ph = bb.bh;
     if (pw < 40 || ph < 12) { if (src.close) src.close(); return out; }
-    const px = W - pw, py = H - ph;
+    const px = bb.px, py = bb.py;
 
     // tile = strip di atas patch, dibalik vertikal (tekstur nyambung di seam)
     const tile = document.createElement('canvas');

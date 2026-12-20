@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JJaptoon Image Downloader
 // @namespace    agora.local
-// @version      1.2.0
-// @description  Download all pages of the current Jjaptoon reader chapter as clean (no-Jjaptoon-logo) images, as a ZIP archive or individual files. Standalone: works without the anti-watermark scripts. v1.2: pure-JS (BigInt) RSA-PKCS1-v1.5 fallback — runtimes with partial WebCrypto (AES ok, RSA import "Unrecognized name") can now sign visitsign without WebCrypto RSA. v1.1: opt-in "perbaiki watermark hulu" checkbox (best-effort corner patch, shared flag with the anti-watermark reader display). Tampermonkey & Violentmonkey.
+// @version      1.2.1
+// @description  Download all pages of the current Jjaptoon reader chapter as clean (no-Jjaptoon-logo) images, as a ZIP archive or individual files. Standalone: works without the anti-watermark scripts. v1.2.1: the opt-in "perbaiki watermark hulu" patch is now badge-aware — it targets the exact 짭툰.com badge footprint per raw width (690→172×169, 720→175×170, 760→190×190, bottom-right anchor) instead of a blind 45%×10% corner, smudging far less of the scene. v1.2: pure-JS (BigInt) RSA-PKCS1-v1.5 signing fallback for runtimes with partial WebCrypto. Tampermonkey & Violentmonkey.
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-download-images.user.js
@@ -341,9 +341,43 @@
   // sudut kanan-bawah dengan salinan blur dari strip bersih di atasnya.
   // Best effort & destruktif: halus di adegan gelap, bisa terlihat sebagai
   // blur di adegan ramai.
-  const PATCH_RIGHT_FRAC = 0.45;  // lebar patch  = 45% lebar, menempel tepi kanan
-  const PATCH_BOTTOM_FRAC = 0.10; // tinggi patch = 10% tinggi, menempel tepi bawah
-  const PATCH_FEATHER = 48;       // px feather di tepi internal (atas & kiri)
+  // Template badge 짭툰.com (watermark situs) — ukuran per lebar raw yang
+  // diberikan user; posisi selalu pojok kanan-bawah. Patch menutupi kotak
+  // badge + pad kecil agar teks hulu yang menempel ikut tertutup.
+  const BADGE_TPL = [
+    { w: 690, bw: 172, bh: 169 },
+    { w: 720, bw: 175, bh: 170 },
+    { w: 760, bw: 190, bh: 190 },
+  ];
+  const BADGE_PAD_TOP = 32;      // px di atas badge (menutup teks hulu)
+  const BADGE_PAD_LEFT = 40;     // px di kiri badge (menutup teks hulu)
+  const BADGE_PAD_RIGHT = 6;     // overhang ke kanan agar feather menutupi penuh
+  const BADGE_PAD_BOTTOM = 6;    // overhang ke bawah agar feather menutupi penuh
+  const BADGE_ANCHOR_R = 0.012;  // margin badge dari tepi kanan (proporsional W)
+  const BADGE_ANCHOR_B = 0.006; // margin badge dari tepi bawah (proporsional H)
+  const PATCH_FEATHER = 48;     // px feather di tepi internal (atas & kiri)
+
+  // Kotak patch dari template badge: entri terdekat per lebar raw, badge
+  // diskala ke lebar aktual, dipas ke pojok kanan-bawah, + pad atas/kiri.
+  function badgeBox(W, H) {
+    let t = BADGE_TPL[0];
+    for (const e of BADGE_TPL) if (Math.abs(e.w - W) < Math.abs(t.w - W)) t = e;
+    const s = W / t.w;
+    const bw = Math.max(48, Math.round(t.bw * s));
+    const bh = Math.max(16, Math.round(t.bh * s));
+    const boxW = bw + BADGE_PAD_LEFT + BADGE_PAD_RIGHT;
+    const boxH = bh + BADGE_PAD_TOP + BADGE_PAD_BOTTOM;
+    const ar = Math.round(W * BADGE_ANCHOR_R);
+    const ab = Math.round(H * BADGE_ANCHOR_B);
+    // kotak dipas ke pojok kanan-bawah (margin badge ar/ab), overhang pad
+    // kanan/bawah agar feather menutupi badge penuh
+    return {
+      px: Math.max(0, W - ar - bw - BADGE_PAD_LEFT),
+      py: Math.max(0, H - ab - bh - BADGE_PAD_TOP),
+      bw: boxW,
+      bh: boxH
+    };
+  }
   const PATCH_JPEG_QUALITY = 0.92;
 
   function patchOn() {
@@ -383,10 +417,10 @@
     out.width = W; out.height = H;
     out.getContext('2d').drawImage(src, 0, 0);
 
-    const pw = Math.round(W * PATCH_RIGHT_FRAC);
-    const ph = Math.round(H * PATCH_BOTTOM_FRAC);
+    const bb = badgeBox(W, H);
+    const pw = bb.bw, ph = bb.bh;
     if (pw < 40 || ph < 12) { if (src.close) src.close(); return out; }
-    const px = W - pw, py = H - ph;
+    const px = bb.px, py = bb.py;
 
     // tile = strip di atas patch, dibalik vertikal (tekstur nyambung di seam)
     const tile = document.createElement('canvas');
