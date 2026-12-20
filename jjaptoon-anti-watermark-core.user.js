@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JJaptoon Anti-Watermark Core
 // @namespace    agora.local
-// @version      3.8.1
-// @description  Companion for "JJaptoon Anti-Watermark" (shim). v3.8: signs object keys via /api/file/visitsign and fetches clean originals via GM_xmlhttpRequest. v3.8.1: harden crypto (minimal RSA import params, surface real WebCrypto errors). Both scripts are required; keep this core at v3.8.1+.
+// @version      3.8.2
+// @description  Companion for "JJaptoon Anti-Watermark" (shim). v3.8: signs object keys via /api/file/visitsign and fetches clean originals via GM_xmlhttpRequest. v3.8.2: pure-JS (BigInt) RSA-PKCS1-v1.5 fallback — some runtimes have partial WebCrypto (AES works, RSA import throws "Algorithm: Unrecognized name"); signing now bypasses WebCrypto when needed. Both scripts are required; keep this core at v3.8.2+.
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark-core.user.js
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '3.8.1';
+  const VERSION = '3.8.2';
   const TAG = '[jjaptoon-nowm]';
   const TIMEOUT_MS = 25000;
   const SIGN_TTL_MS = 50 * 60 * 1000;  // signature visitsign berlaku 3600 dtk; pakai 50 mnt
@@ -59,6 +59,84 @@
       s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x10000));
     }
     return btoa(s);
+  }
+
+  // ---------- RSA-PKCS1-v1.5 pure-JS (BigInt) — fallback bila WebCrypto tak kenal RSA ----------
+  // Beberapa runtime (WebView/sandbox) punya WebCrypto parsial: AES-CBC dikenal,
+  // RSA-PKCS1-v1_5 tidak ("Algorithm: Unrecognized name"). Fallback ini
+  // melakukan enkripsi PKCS1v1.5 dengan BigInt, tanpa WebCrypto.
+  function derToBig(bytes) {
+    let v = 0n;
+    for (let i = 0; i < bytes.length; i++) v = (v << 8n) | BigInt(bytes[i]);
+    return v;
+  }
+  // BigInt standar tak punya .bitLength(); hitung panjang byte (k) manual.
+  function bigByteLen(v) {
+    let len = 0;
+    for (let x = v; x > 0n; x >>= 8n) len++;
+    return len;
+  }
+  function modPow(base, exp, mod) {
+    let result = 1n;
+    base = base % mod;
+    while (exp > 0n) {
+      if (exp & 1n) result = (result * base) % mod;
+      exp >>= 1n;
+      base = (base * base) % mod;
+    }
+    return result;
+  }
+  function parseSpkiRsa(der) {
+    let i = 0;
+    function readLen() {
+      const b = der[i++];
+      if (b < 0x80) return b;
+      const numLen = b & 0x7f;
+      let len = 0;
+      for (let k = 0; k < numLen; k++) len = len * 256 + der[i++];
+      return len;
+    }
+    i++; readLen();          // SEQUENCE luar
+    i++; const l1 = readLen(); i += l1;   // SEQUENCE algoritma
+    i++; readLen(); i++;     // BIT STRING + unused-bits
+    i++; readLen();          // SEQUENCE RSAPublicKey
+    i++; const lenM = readLen();
+    const modBytes = der.slice(i, i + lenM); i += lenM;
+    i++; const lenE = readLen();
+    const expBytes = der.slice(i, i + lenE);
+    // n bisa disimpan dgn byte 0x00 depan (257 byte utk 2048-bit); panjang asli
+    // diambil dari nilai n agar panjang ciphertext (k) benar.
+    const n = derToBig(modBytes);
+    const e = derToBig(expBytes);
+    return { n, e, nByteLen: bigByteLen(n) };
+  }
+  function safeRandom(n) {
+    const out = new Uint8Array(n);
+    try {
+      if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(out);
+      else for (let j = 0; j < n; j++) out[j] = Math.floor(Math.random() * 256);
+    } catch (e) { for (let j = 0; j < n; j++) out[j] = Math.floor(Math.random() * 256); }
+    return out;
+  }
+  function rsaSignJs(pubkeyB64, msgStr) {
+    const { n, e, nByteLen } = parseSpkiRsa(b64ToBytes(pubkeyB64));
+    const msgBytes = new TextEncoder().encode(msgStr);
+    const k = nByteLen, mLen = msgBytes.length;
+    if (mLen > k - 11) throw new Error('pesan terlalu panjang utk RSA JS');
+    const psLen = k - mLen - 3;
+    const rnd = safeRandom(psLen);
+    for (let i = 0; i < psLen; i++) { let b = rnd[i]; while (b === 0) b = safeRandom(1)[0]; rnd[i] = b; }
+    const em = new Uint8Array(k);
+    em[0] = 0; em[1] = 2;
+    rnd.forEach((b, idx) => { em[idx + 2] = b; });
+    em[k - mLen - 1] = 0;
+    msgBytes.forEach((b, idx) => { em[k - mLen + idx] = b; });
+    let mBig = 0n;
+    for (let i = 0; i < k; i++) mBig = (mBig << 8n) | BigInt(em[i]);
+    let c = modPow(mBig, e, n);
+    const out = new Uint8Array(k);
+    for (let i = k - 1; i >= 0; i--) { out[i] = Number(c & 0xffn); c >>= 8n; }
+    return out;
   }
 
   // ---------- XHR extension (tanpa batas CORS) ----------
@@ -115,22 +193,17 @@
         const s = crypto.subtle;
         const aes = await s.importKey('raw', b64ToBytes(cfg.aesKey), { name: 'AES-CBC' }, false, ['encrypt', 'decrypt']);
         const iv = b64ToBytes(cfg.aesIv);
-        // RSA-PKCS1-v1_5: import hanya butuh {name, hash?}. Param generate
-        // (modulusLength, publicExponent) tak relevan di importKey; gunakan
-        // bentuk minimal + tangkap pesan asli bila gagal.
-        let rsa = null, lastErr = null;
-        const algos = [
-          { name: 'RSA-PKCS1-v1_5', hash: 'SHA-256' },
-          { name: 'RSA-PKCS1-v1_5' }
-        ];
-        for (const alg of algos) {
-          try {
-            rsa = await s.importKey('spki', b64ToBytes(cfg.pubkey), alg, false, ['encrypt']);
-            break;
-          } catch (e) { lastErr = e; }
+        // sign: coba WebCrypto RSA; bila runtime tak mendukung RSA (WebCrypto parsial),
+        // fallback ke RSA pure-JS (BigInt) — hasil identik, tak butuh WebCrypto.
+        let signB64 = null, lastErr = null;
+        try {
+          const rsa = await s.importKey('spki', b64ToBytes(cfg.pubkey), { name: 'RSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['encrypt']);
+          signB64 = bytesToB64(await s.encrypt({ name: 'RSA-PKCS1-v1_5' }, rsa, new TextEncoder().encode('cartoon')));
+        } catch (err) {
+          lastErr = err;
+          signB64 = bytesToB64(rsaSignJs(cfg.pubkey, 'cartoon'));
         }
-        if (!rsa) throw new Error('public key RSA tidak valid' + (lastErr ? ' (' + lastErr.message + ')' : ''));
-        const signB64 = bytesToB64(await s.encrypt({ name: 'RSA-PKCS1-v1_5' }, rsa, new TextEncoder().encode('cartoon')));
+        if (lastErr) log('WebCrypto RSA tak tersedia (' + (lastErr.message || lastErr) + ') — pakai fallback JS');
         cryptoApi = {
           encryptJson: async (jsonStr) => {
             const ct = await s.encrypt({ name: 'AES-CBC', iv }, aes, new TextEncoder().encode(jsonStr));

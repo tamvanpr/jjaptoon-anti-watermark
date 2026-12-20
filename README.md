@@ -50,7 +50,7 @@ files themselves (the Jjaptoon logo is gone, but e.g. a bottom-right
 `아지툰소설 novelagit.xyz` text block remains, because it was in the stored
 originals). No URL path can remove that — `visitsign` only signs the exact
 files in each chapter's manifest (any other key is rejected with 403,
-verified live). Since v3.9.1 (shim) / v1.1.1 (downloader) there is an
+verified live). Since v3.9.1 (shim) / v1.1 (downloader) there is an
 **opt-in, best-effort pixel patch**: the "Perbaiki watermark hulu" checkbox
 in the downloader panel fills the bottom-right corner with a blurred,
 vertically-flipped copy of the strip above it, hiding the text block. The
@@ -59,6 +59,12 @@ flag is stored per title in `localStorage`; the anti-watermark shim polls it
 reader display follows the same choice. It is destructive and not
 invisible — on dark scenes it reads as a soft blur; on busy/bright corners a
 smudge may be visible. Titles without a third-party watermark never need it.
+
+**Crypto note:** the visitsign signature is RSA-PKCS1-v1.5 of a fixed
+string. On runtimes whose WebCrypto is partial (AES works but RSA import
+fails with `Algorithm: Unrecognized name` — some WebViews/sandboxes), v1.2 /
+core v3.8.2 fall back to a pure-JS BigInt implementation of the same
+padding, so signing still works without WebCrypto RSA.
 
 **Downloader:** the panel (bottom-right corner, reader pages only) fetches
 signed CDN URLs via the site's own `/api/file/visitsign` endpoint (AES/RSA
@@ -76,9 +82,11 @@ compressed). "Per-gambar" mode saves each file individually via `a[download]`.
   - `IDB cache dihapus: …` → the site's persisted image cache was cleared (normal, one-time; stale watermarked blobs no longer shortcut the clean path).
 - Downloader: look for `[jjaptoon-dl]` lines. `selesai: 168 gambar` = success.
   `ERROR: …` → share the console log.
-  - `ERROR: public key RSA tidak valid (…)` → the inner message now shows the
-    real WebCrypto failure. If it says `crypto.subtle` is unavailable, the
-    browser/sandbox lacks WebCrypto (needs https + a modern browser).
+  - `ERROR: public key RSA tidak valid (…)` → older build (pre-v1.2). Update the
+    script; v1.2 falls back to pure-JS signing when WebCrypto lacks RSA.
+  - `visitsign code 403` / "N batch tak bisa ditandatangani" → the site
+    rotated the chapter's object paths (the manifest changed). Reload the
+    reader page so the downloader reads the fresh `reader-start`, then retry.
   - `patch hulu diterapkan` / `patch gagal, pakai byte bersih tanpa patch` →
     the opt-in corner patch applied / failed on one page (that page is saved
     unpatched, the rest continue).
