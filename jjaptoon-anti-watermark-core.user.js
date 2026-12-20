@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JJaptoon Anti-Watermark Core
 // @namespace    agora.local
-// @version      3.8.0
-// @description  Companion for "JJaptoon Anti-Watermark" (shim). v3.8: clean bytes now come from /api/file/visitsign-signed URLs — fetching the raw CDN host with the reader's own signature now returns the same watermarked WebP as /_reader (verified live 2026-12-14), so the core signs object keys through the site's visitsign endpoint (AES/RSA, same crypto as the downloader script), caches the signed URLs, and fetches the original (unwatermarked by Jjaptoon) images via GM_xmlhttpRequest. Both scripts are required; keep this core at v3.8.0+.
+// @version      3.8.1
+// @description  Companion for "JJaptoon Anti-Watermark" (shim). v3.8: signs object keys via /api/file/visitsign and fetches clean originals via GM_xmlhttpRequest. v3.8.1: harden crypto (minimal RSA import params, surface real WebCrypto errors). Both scripts are required; keep this core at v3.8.1+.
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark-core.user.js
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '3.8.0';
+  const VERSION = '3.8.1';
   const TAG = '[jjaptoon-nowm]';
   const TIMEOUT_MS = 25000;
   const SIGN_TTL_MS = 50 * 60 * 1000;  // signature visitsign berlaku 3600 dtk; pakai 50 mnt
@@ -111,26 +111,33 @@
       try {
         const cfg = getCfg();
         if (!cfg.aesKey || !cfg.aesIv || !cfg.pubkey) throw new Error('config kriptografi belum ada di halaman (document-start)');
-        const aes = await crypto.subtle.importKey('raw', b64ToBytes(cfg.aesKey), { name: 'AES-CBC' }, false, ['encrypt', 'decrypt']);
+        if (typeof crypto === 'undefined' || !crypto.subtle) throw new Error('WebCrypto (crypto.subtle) tidak tersedia di browser ini');
+        const s = crypto.subtle;
+        const aes = await s.importKey('raw', b64ToBytes(cfg.aesKey), { name: 'AES-CBC' }, false, ['encrypt', 'decrypt']);
         const iv = b64ToBytes(cfg.aesIv);
-        let rsa = null;
-        const exponents = [new Uint8Array([1, 0, 1]), new Uint8Array([3])];
-        for (const exp of exponents) {
+        // RSA-PKCS1-v1_5: import hanya butuh {name, hash?}. Param generate
+        // (modulusLength, publicExponent) tak relevan di importKey; gunakan
+        // bentuk minimal + tangkap pesan asli bila gagal.
+        let rsa = null, lastErr = null;
+        const algos = [
+          { name: 'RSA-PKCS1-v1_5', hash: 'SHA-256' },
+          { name: 'RSA-PKCS1-v1_5' }
+        ];
+        for (const alg of algos) {
           try {
-            rsa = await crypto.subtle.importKey('spki', b64ToBytes(cfg.pubkey),
-              { name: 'RSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: exp, hash: 'SHA-256' }, false, ['encrypt']);
+            rsa = await s.importKey('spki', b64ToBytes(cfg.pubkey), alg, false, ['encrypt']);
             break;
-          } catch (e) { /* coba eksponen berikutnya */ }
+          } catch (e) { lastErr = e; }
         }
-        if (!rsa) throw new Error('public key RSA tidak valid');
-        const signB64 = bytesToB64(await crypto.subtle.encrypt({ name: 'RSA-PKCS1-v1_5' }, rsa, new TextEncoder().encode('cartoon')));
+        if (!rsa) throw new Error('public key RSA tidak valid' + (lastErr ? ' (' + lastErr.message + ')' : ''));
+        const signB64 = bytesToB64(await s.encrypt({ name: 'RSA-PKCS1-v1_5' }, rsa, new TextEncoder().encode('cartoon')));
         cryptoApi = {
           encryptJson: async (jsonStr) => {
-            const ct = await crypto.subtle.encrypt({ name: 'AES-CBC', iv }, aes, new TextEncoder().encode(jsonStr));
+            const ct = await s.encrypt({ name: 'AES-CBC', iv }, aes, new TextEncoder().encode(jsonStr));
             return bytesToB64(ct);
           },
           decryptB64: async (b64) => {
-            const pt = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, aes, b64ToBytes(b64));
+            const pt = await s.decrypt({ name: 'AES-CBC', iv }, aes, b64ToBytes(b64));
             return new TextDecoder().decode(pt);
           },
           signB64

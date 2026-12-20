@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JJaptoon Anti-Watermark
 // @namespace    agora.local
-// @version      3.9.0
-// @description  Remove the Jjaptoon reader watermark. v3.8: clean bytes come from /api/file/visitsign-signed originals (the raw host + reader signature now serves the same watermarked WebP as /_reader). v3.9: opt-in best-effort pixel patch for titles whose SOURCE files carry a third-party text block baked in (e.g. bottom-right "아지툰소설 novelagit.xyz") — no URL path can remove that, so the toggle (bottom-left, reader pages) mirrors + blurs the strip above the corner over it. Per title, localStorage. Install BOTH this script and jjaptoon-anti-watermark-core.user.js (core v3.8.0+ required).
+// @version      3.9.1
+// @description  Remove the Jjaptoon reader watermark. v3.8: clean bytes come from /api/file/visitsign-signed originals (the raw host + reader signature now serves the same watermarked WebP as /_reader). v3.9: opt-in best-effort pixel patch for titles whose SOURCE files carry a third-party text block baked in (e.g. bottom-right "아지툰소설 novelagit.xyz"). v3.9.1: the patch toggle button is removed (it collided with the downloader panel) — the patch is now controlled solely by the downloader panel's checkbox; this shim polls that per-title flag and re-applies it. Install BOTH this script and jjaptoon-anti-watermark-core.user.js (core v3.8.1+ recommended).
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark.user.js
@@ -24,7 +24,7 @@
   if (window.__jjNowmShim) return; // cegah dobel inject skrip yang sama
   window.__jjNowmShim = true;
 
-  const VERSION = '3.9.0';
+  const VERSION = '3.9.1';
   const TAG = '[jjaptoon-nowm]';
   const CORE_TIMEOUT = 25000;   // ms, tunggu balasan core (sign + fetch)
   const MAX_FAIL = 6;           // core gagal beruntun -> jeda sementara
@@ -92,11 +92,8 @@
     if (!k) return false;
     try { return localStorage.getItem(k) === '1'; } catch (e) { return false; }
   }
-  function setPatchOn(on) {
-    const k = patchFlagKey();
-    if (!k) return;
-    try { on ? localStorage.setItem(k, '1') : localStorage.removeItem(k); } catch (e) {}
-  }
+
+  // (flag ditulis oleh checkbox panel downloader; shim hanya membacanya)
 
   function decodeImageBytes(bytes, mime) {
     const blob = new Blob([bytes], { type: mime || 'image/jpeg' });
@@ -515,28 +512,23 @@
       childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset', 'data-reader-key']
     });
   };
-  // ---------- toggle patch hulu (halaman reader saja) ----------
-  // Opt-in per judul (localStorage, sama dengan checkbox skrip downloader).
-  // Saat ON: cache gambar situs dibersihkan agar pipeline reader re-fetch
-  // (swap + patch berjalan lagi), dan <img> terakhir langsung di-patch ulang.
-  function startPatchToggle() {
-    if (!/^\/reader\/\d+/.test(location.pathname)) return;
-    const btn = document.createElement('button');
-    const paint = () => {
-      btn.textContent = patchOn() ? '🧽 patch hulu: ON' : '🧽 patch hulu: OFF';
-      btn.style.opacity = patchOn() ? '1' : '.65';
-    };
-    paint();
-    btn.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483647;' +
-      'background:#1118;color:#fff;font:11px/1.4 system-ui,sans-serif;padding:6px 9px;' +
-      'border-radius:8px;border:1px solid #333;cursor:pointer;' +
-      'box-shadow:0 2px 10px rgba(0,0,0,.4);user-select:none;';
-    btn.title = 'Best effort: tutup blok teks hulu (mis. situs novel) yang terbakar di sudut kanan-bawah file sumber. Pilihan disimpan per judul.';
-    btn.addEventListener('click', () => {
-      const now = !patchOn();
-      setPatchOn(now);
-      paint();
-      log(now ? 'patch hulu ON — cache gambar situs dibersihkan, reader akan re-fetch' : 'patch hulu OFF');
+  // ---------- patch hulu: mengikuti flag dari checkbox panel downloader ----------
+  // Kontrol satu-satunya: checkbox "Perbaiki watermark hulu" di panel downloader
+  // (localStorage per judul, sama persis dengan yang ditulis shim). Shim mem-poll
+  // flag tiap 3 dtk: bila berubah ON, cache gambar situs dibersihkan (reader
+  // re-fetch -> swap + patch), dan <img> yang sudah ter-swap di-patch ulang.
+  let patchPolling = false;
+  let patchState = patchOn();
+  function startPatchPolling() {
+    if (patchPolling) return;
+    patchPolling = true;
+    setInterval(() => {
+      let now;
+      try { now = patchOn(); } catch (e) { return; }
+      if (now === patchState) return;
+      patchState = now;
+      log(now ? 'flag patch hulu ON (dari panel downloader) — cache gambar situs dibersihkan, reader re-fetch'
+              : 'flag patch hulu OFF');
       if (now) { try { idbDelete('cartoon-img-cache'); } catch (e) {} }
       if (lastSwapped && lastSwapped.st.raw) {
         const img = lastSwapped.img, st = lastSwapped.st;
@@ -552,13 +544,12 @@
           log(now ? 'patch hulu diterapkan ke gambar terakhir' : 'gambar terakhir dikembalikan ke byte bersih (tanpa patch)');
         }).catch(() => {});
       }
-    });
-    (document.body || document.documentElement).appendChild(btn);
+    }, 3000);
   }
 
-  const start = () => { startImgWatch(); startPatchToggle(); };
+  const start = () => { startImgWatch(); startPatchPolling(); };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
   else start();
 
-  log('shim v' + VERSION + ' aktif (perlu core v3.8.0+ agar byte bersih terkirim; patch hulu opt-in: tombol kiri-bawah di reader)');
+  log('shim v' + VERSION + ' aktif (perlu core v3.8.0+ agar byte bersih terkirim; patch hulu opt-in via checkbox panel downloader)');
 })();

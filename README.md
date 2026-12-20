@@ -49,14 +49,16 @@ Note: a few titles carry a *third-party* watermark baked into the source
 files themselves (the Jjaptoon logo is gone, but e.g. a bottom-right
 `아지툰소설 novelagit.xyz` text block remains, because it was in the stored
 originals). No URL path can remove that — `visitsign` only signs the exact
-files in each chapter's manifest. Since v3.9 (shim) / v1.1 (downloader) there
-is an **opt-in, best-effort pixel patch**: an on-screen toggle (reader pages,
-bottom-left button) / panel checkbox fills the bottom-right corner with a
-blurred, vertically-flipped copy of the strip above it, hiding the text block.
-The choice is stored per title in `localStorage`, shared by both scripts.
-It is destructive and not invisible — on dark scenes it reads as a soft
-blur; on busy/bright corners a smudge may be visible. Titles without a
-third-party watermark never need it.
+files in each chapter's manifest (any other key is rejected with 403,
+verified live). Since v3.9.1 (shim) / v1.1.1 (downloader) there is an
+**opt-in, best-effort pixel patch**: the "Perbaiki watermark hulu" checkbox
+in the downloader panel fills the bottom-right corner with a blurred,
+vertically-flipped copy of the strip above it, hiding the text block. The
+flag is stored per title in `localStorage`; the anti-watermark shim polls it
+(every 3 s, plus a one-shot re-apply of the last swapped image) so the
+reader display follows the same choice. It is destructive and not
+invisible — on dark scenes it reads as a soft blur; on busy/bright corners a
+smudge may be visible. Titles without a third-party watermark never need it.
 
 **Downloader:** the panel (bottom-right corner, reader pages only) fetches
 signed CDN URLs via the site's own `/api/file/visitsign` endpoint (AES/RSA
@@ -74,6 +76,12 @@ compressed). "Per-gambar" mode saves each file individually via `a[download]`.
   - `IDB cache dihapus: …` → the site's persisted image cache was cleared (normal, one-time; stale watermarked blobs no longer shortcut the clean path).
 - Downloader: look for `[jjaptoon-dl]` lines. `selesai: 168 gambar` = success.
   `ERROR: …` → share the console log.
+  - `ERROR: public key RSA tidak valid (…)` → the inner message now shows the
+    real WebCrypto failure. If it says `crypto.subtle` is unavailable, the
+    browser/sandbox lacks WebCrypto (needs https + a modern browser).
+  - `patch hulu diterapkan` / `patch gagal, pakai byte bersih tanpa patch` →
+    the opt-in corner patch applied / failed on one page (that page is saved
+    unpatched, the rest continue).
 - The first image after a clean swap can take a moment to appear (bytes are pulled
   through the extension XHR, a few MB for large pages) — a brief broken-image
   flicker is expected, not an error.
