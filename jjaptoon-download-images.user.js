@@ -2,7 +2,7 @@
 // @name         JJaptoon Image Downloader
 // @namespace    agora.local
 // @version      1.2.3
-// @description  Download all pages of the current Jjaptoon reader chapter as clean (no-Jjaptoon-logo) images, as a ZIP archive or individual files. Standalone: works without the anti-watermark scripts. v1.2.1: the opt-in "perbaiki watermark hulu" patch is now badge-aware — it targets the exact 짭툰.com badge footprint per raw width (690→172×169, 720→175×170, 760→190×190, bottom-right anchor) instead of a blind 45%×10% corner, smudging far less of the scene. v1.2: pure-JS (BigInt) RSA-PKCS1-v1.5 signing fallback for runtimes with partial WebCrypto. Tampermonkey & Violentmonkey.
+// @description  Download all pages of the current Jjaptoon reader chapter as clean (no-Jjaptoon-logo) images, as a ZIP archive or individual files. Standalone: works without the anti-watermark scripts. v1.2.3: alpha-based watermark removal — embeds 3 badge PNGs as base64, applies mathematical inverse alpha blending per pixel (no more blur/feather). v1.2.1: the opt-in "perbaiki watermark hulu" patch is now badge-aware — it targets the exact 짭툰.com badge footprint per raw width (690→172×169, 720→175×170, 760→190×190, bottom-right anchor) instead of a blind 45%×10% corner, smudging far less of the scene. v1.2: pure-JS (BigInt) RSA-PKCS1-v1.5 signing fallback for runtimes with partial WebCrypto. Tampermonkey & Violentmonkey.
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-download-images.user.js
