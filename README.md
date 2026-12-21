@@ -50,15 +50,24 @@ files themselves (the Jjaptoon logo is gone, but e.g. a bottom-right
 `아지툰소설 novelagit.xyz` text block remains, because it was in the stored
 originals). No URL path can remove that — `visitsign` only signs the exact
 files in each chapter's manifest (any other key is rejected with 403,
-verified live). Since v3.9.4 (shim) / v1.2.3 (downloader) there is an
-**opt-in, pixel-precise watermark removal**: the "Perbaiki watermark hulu"
-checkbox in the downloader panel now performs **mathematical inverse alpha
-blending** using the actual badge PNGs (embedded as base64 in the script).
-For each pixel in the badge area, the formula
-`original = (255*watermarked - alpha*badge_color) / (255 - alpha)`
-recovers the underlying content — no blur, no feather, no smudge.
-The 3 badge templates (690→172×169, 720→175×170, 760→190×190) are embedded
-directly in the script; no external fetch required.
+verified live). Since v3.9.6 (shim) / v1.2.5 (downloader) the "Perbaiki watermark hulu"
+checkbox performs **real unwatermarking via inverse-alpha (Fire's formula)**
+using the 3 semi-transparent badge templates you provided (embedded in the
+script as raw-RGBA base64 — no external fetch). For every pixel where the
+badge has alpha `a > 3`, it recovers the pixel underneath:
+`original = (255·watermarked − a·badge) / (255 − a)`,
+then applies a light denoise blur (to kill JPEG noise amplified by the
+division) and a feathered composite so the patch blends into the surrounding
+artwork. The badge is **removed**, not blurred over.
+
+Note: because these are **lossy JPEG** files with a **semi-transparent**
+overlay, a perfect reconstruction is impossible — a faint ghost of the
+badge can remain in high-contrast areas. If a ghost persists, raise
+`UNWM.ALPHA_ADJUST` (0.9–1.1) in the script to better match the actual
+rendered opacity.
+
+The download panel also **auto-recreates on SPA navigation** (every 2 s) so
+it no longer requires a page refresh when moving between chapters.
 
 **Crypto note:** the visitsign signature is RSA-PKCS1-v1.5 of a fixed
 string. On runtimes whose WebCrypto is partial (AES works but RSA import
