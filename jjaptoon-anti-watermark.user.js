@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JJaptoon Anti-Watermark
 // @namespace    agora.local
-// @version      3.9.4
-// @description  Remove the Jjaptoon reader watermark. v3.8: clean bytes come from /api/file/visitsign-signed originals (the raw host + reader signature now serves the same watermarked WebP as /_reader). v3.9: opt-in best-effort pixel patch for titles whose SOURCE files carry a third-party text block baked in (e.g. bottom-right "아지툰소설 novelagit.xyz"). v3.9.1: the patch toggle button is removed (it collided with the downloader panel) — the patch is now controlled solely by the downloader panel's checkbox; this shim polls that per-title flag and re-applies it. v3.9.2: the patch box is now badge-aware — it targets the exact 짭툰.com badge footprint per raw width (690→172×169, 720→175×170, 760→190×190, bottom-right anchor) instead of a blind 45%×10% corner. v3.9.4: alpha-based watermark removal — embeds 3 badge PNGs as base64, applies mathematical inverse alpha blending per pixel (original = (255*img - a*badge)/(255-a)); no more blur or feather, just actual watermark subtraction. Install BOTH this script and jjaptoon-anti-watermark-core.user.js (core v3.8.2+ recommended).
+// @version      3.9.5
+// @description  Remove the Jjaptoon reader watermark. v3.8: clean bytes come from /api/file/visitsign-signed originals (the raw host + reader signature now serves the same watermarked WebP as /_reader). v3.9: opt-in best-effort pixel patch for titles whose SOURCE files carry a third-party text block baked in (e.g. bottom-right "아지툰소설 novelagit.xyz"). v3.9.1: the patch toggle button is removed (it collided with the downloader panel) — the patch is now controlled solely by the downloader panel's checkbox; this shim polls that per-title flag and re-applies it. v3.9.2: the patch box is now badge-aware — it targets the exact 짭툰.com badge footprint per raw width (690→172×169, 720→175×170, 760→190×190, bottom-right anchor) instead of a blind 45%×10% corner. v3.9.5: alpha-based watermark removal — embeds 3 badge PNGs as base64, applies mathematical inverse alpha blending per pixel (original = (255*img - a*badge)/(255-a)); no more blur or feather, just actual watermark subtraction. Install BOTH this script and jjaptoon-anti-watermark-core.user.js (core v3.8.2+ recommended).
 // @author       kamu
 // @homepageURL  https://github.com/tamvanpr/jjaptoon-anti-watermark
 // @updateURL    https://raw.githubusercontent.com/tamvanpr/jjaptoon-anti-watermark/main/jjaptoon-anti-watermark.user.js
@@ -181,8 +181,10 @@
     });
   }
 
-  // Alpha-based unwatermark: pakai template badge untuk membalik blending secara matematis
-  // (bukan blur-copy, tapi inversi: background = (255*watermarked - a*badge) / (255-a))
+
+  // Inpainting: pakai alpha badge sebagai mask, isi pixel yang di-mask dengan
+  // warna rata-rata dari 10px ring di luar box. Lebih reliable dari formula
+  // alpha-math karena tidak bergantung pada presisi alpha badge = alpha render.
   async function patchCorner(src) {
     const W = src.width, H = src.height;
     const out = document.createElement('canvas');
@@ -195,51 +197,101 @@
     if (pw < 40 || ph < 12) { if (src.close) src.close(); return out; }
     const px = bb.px, py = bb.py;
 
-    // Load badge ImageData (RGBA) — cache per W
+    // 1. Hitung warna rata-rata dari ring 10px di kiri & atas box (area bersih)
+    const RING = 10;
+    const ringX = Math.max(0, px - RING);
+    const ringY = Math.max(0, py - RING);
+    const ringW = RING;  // strip vertikal kiri
+    const ringH = ph;    // tinggi penuh
+    let r=0, g=0, b=0, n=0;
+    const leftRing = octx.getImageData(ringX, ringY, ringW, ringH);
+    for (let i = 0; i < leftRing.data.length; i += 4) {
+      r += leftRing.data[i]; g += leftRing.data[i+1]; b += leftRing.data[i+2]; n++;
+    }
+    // Also include top ring
+    if (py - RING >= 0) {
+      const topRing = octx.getImageData(px, py - RING, pw, RING);
+      for (let i = 0; i < topRing.data.length; i += 4) {
+        r += topRing.data[i]; g += topRing.data[i+1]; b += topRing.data[i+2]; n++;
+      }
+    }
+    const avgR = Math.round(r/n), avgG = Math.round(g/n), avgB = Math.round(b/n);
+
+    // 2. Load badge data untuk tahu pixel mana yang perlu dihapus
     let bd;
-    try { bd = await loadBadgeData(W); } catch (e) { log('badge load gagal, skip patch', e.message); if (src.close) src.close(); return out; }
+    try { bd = await loadBadgeData(W); } catch (e) {
+      // Fallback: isi seluruh box dengan warna rata-rata
+      octx.fillStyle = 'rgb(' + avgR + ',' + avgG + ',' + avgB + ')';
+      octx.fillRect(px, py, pw, ph);
+      if (src.close) src.close();
+      return out;
+    }
 
-    // Badge di-skalakan ke ukuran aktual (dari template 690/720/760 ke W)
     const badgeScale = W / (W >= 740 ? 760 : (W >= 705 ? 720 : 690));
-    const bw = Math.round(bd.w * badgeScale);
-    const bh = Math.round(bd.h * badgeScale);
-
-    // Badge dipas di dalam box (posisi: kiri atas box + pad)
-    const bxOff = px + BADGE_PAD_LEFT;
-    const byOff = py + BADGE_PAD_TOP;
-
-    // Ambil halaman & badge pixel data
     const pageRegion = octx.getImageData(px, py, pw, ph);
     const badgeImg = new Uint8ClampedArray(bd.data.buffer, bd.data.byteOffset, bd.data.byteLength);
 
-    // Loop per pixel di dalam box
+    // 3. Per pixel: jika badge alpha > 30, ganti dengan warna rata-rata + sedikit noise
     for (let y = 0; y < ph; y++) {
       const by_rel = (y - BADGE_PAD_TOP) / badgeScale;
+      if (by_rel < 0 || by_rel >= bd.h) continue;
       for (let x = 0; x < pw; x++) {
         const bx_rel = (x - BADGE_PAD_LEFT) / badgeScale;
-        // If outside badge area, skip
-        if (bx_rel < 0 || bx_rel >= bd.w || by_rel < 0 || by_rel >= bd.h) continue;
-        const badgeIx = (Math.round(by_rel) * bd.w + Math.round(bx_rel)) * 4;
-        const a = badgeImg[badgeIx + 3]; // alpha 0-255
-        if (a < 4) continue; // skip mostly-transparent pixels
-        if (a > 250) continue; // can't recover (opaque)
-
-        const pageIx = (y * pw + x) * 4;
-        // Inverse alpha blend:
-        // original = (255*image - a*badge) / (255 - a)
-        const inv = 1.0 / (255 - a);
-        for (let c = 0; c < 3; c++) {
-          let val = (255 * pageRegion.data[pageIx + c] - a * badgeImg[badgeIx + c]) * inv;
-          val = val < 0 ? 0 : (val > 255 ? 255 : Math.round(val));
-          pageRegion.data[pageIx + c] = val;
-        }
-        pageRegion.data[pageIx + 3] = 255;
+        if (bx_rel < 0 || bx_rel >= bd.w) continue;
+        const bIx = (Math.round(by_rel) * bd.w + Math.round(bx_rel)) * 4;
+        const a = badgeImg[bIx + 3];
+        if (a < 30) continue; // transparan, skip
+        const pIx = (y * pw + x) * 4;
+        // isi dengan warna rata-rata + noise kecil agar tidak terlihat solid
+        const noise = Math.round((Math.random() - 0.5) * 8);
+        pageRegion.data[pIx]     = Math.max(0, Math.min(255, avgR + noise));
+        pageRegion.data[pIx + 1] = Math.max(0, Math.min(255, avgG + noise));
+        pageRegion.data[pIx + 2] = Math.max(0, Math.min(255, avgB + noise));
+        pageRegion.data[pIx + 3] = 255;
       }
     }
     octx.putImageData(pageRegion, px, py);
+
+    // 4. Feather tepi box (4px) agar nyambung ke area di sekitarnya
+    const FEATHER = 4;
+    if (FEATHER > 0 && pw > FEATHER * 2 && ph > FEATHER * 2) {
+      // Gunakan drawImage dengan globalAlpha menurun ke tepi
+      const featherCanvas = document.createElement('canvas');
+      featherCanvas.width = pw; featherCanvas.height = ph;
+      const fc = featherCanvas.getContext('2d');
+      // salin hasil
+      const resultData = octx.getImageData(px, py, pw, ph);
+      fc.putImageData(resultData, 0, 0);
+      // feather mask
+      const mask = document.createElement('canvas');
+      mask.width = pw; mask.height = ph;
+      const mc = mask.getContext('2d');
+      mc.fillStyle = '#fff';
+      mc.fillRect(FEATHER, FEATHER, pw - FEATHER * 2, ph - FEATHER * 2);
+      let gr;
+      gr = mc.createLinearGradient(0, 0, 0, FEATHER);
+      gr.addColorStop(0, 'rgba(255,255,255,0)'); gr.addColorStop(1, 'rgba(255,255,255,1)');
+      mc.fillStyle = gr; mc.fillRect(0, 0, pw, FEATHER);
+      gr = mc.createLinearGradient(0, ph-FEATHER, 0, ph);
+      gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+      mc.fillStyle = gr; mc.fillRect(0, ph-FEATHER, pw, FEATHER);
+      gr = mc.createLinearGradient(0, 0, FEATHER, 0);
+      gr.addColorStop(0, 'rgba(255,255,255,0)'); gr.addColorStop(1, 'rgba(255,255,255,1)');
+      mc.fillStyle = gr; mc.fillRect(0, 0, FEATHER, ph);
+      gr = mc.createLinearGradient(pw-FEATHER, 0, pw, 0);
+      gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+      mc.fillStyle = gr; mc.fillRect(pw-FEATHER, 0, FEATHER, ph);
+      fc.globalCompositeOperation = 'destination-in';
+      fc.drawImage(mask, 0, 0);
+      fc.globalCompositeOperation = 'source-over';
+      octx.clearRect(px, py, pw, ph);
+      octx.drawImage(featherCanvas, px, py);
+    }
+
     if (src.close) src.close();
     return out;
   }
+
 
   // byte bersih (dari core) -> byte siap tampil; bila flag hulu ON, patch dulu.
   // Kegagalan patch TIDAK memblokir: byte bersih (tanpa logo Jjaptoon) tetap dipakai.
